@@ -1,0 +1,281 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 1,
+    "identityHash": "cbb648877f9d3085de81b2ca76614d61",
+    "entities": [
+      {
+        "tableName": "installation",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER NOT NULL, `installationId` TEXT NOT NULL, `endpointHost` TEXT NOT NULL, `controlEpoch` INTEGER NOT NULL, `activationState` TEXT NOT NULL, `encryptedSecretB64` TEXT NOT NULL, `secretIvB64` TEXT NOT NULL, `lastContactResult` TEXT NOT NULL, `lastContactAtMs` INTEGER, `lastConfirmedSuccessAtMs` INTEGER, `serverReason` TEXT NOT NULL, `recoveryEpoch` TEXT NOT NULL, `completedCount` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "installationId",
+            "columnName": "installationId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "endpointHost",
+            "columnName": "endpointHost",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "controlEpoch",
+            "columnName": "controlEpoch",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "activationState",
+            "columnName": "activationState",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "encryptedSecretB64",
+            "columnName": "encryptedSecretB64",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "secretIvB64",
+            "columnName": "secretIvB64",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastContactResult",
+            "columnName": "lastContactResult",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "lastContactAtMs",
+            "columnName": "lastContactAtMs",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "lastConfirmedSuccessAtMs",
+            "columnName": "lastConfirmedSuccessAtMs",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "serverReason",
+            "columnName": "serverReason",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "recoveryEpoch",
+            "columnName": "recoveryEpoch",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "completedCount",
+            "columnName": "completedCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "volume_cursor",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`volumeName` TEXT NOT NULL, `providerVersion` TEXT NOT NULL, `generationUpperBound` INTEGER, `scanEpoch` INTEGER NOT NULL, `pageKey` TEXT, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`volumeName`))",
+        "fields": [
+          {
+            "fieldPath": "volumeName",
+            "columnName": "volumeName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "providerVersion",
+            "columnName": "providerVersion",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "generationUpperBound",
+            "columnName": "generationUpperBound",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "scanEpoch",
+            "columnName": "scanEpoch",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "pageKey",
+            "columnName": "pageKey",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "updatedAtMs",
+            "columnName": "updatedAtMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "volumeName"
+          ]
+        }
+      },
+      {
+        "tableName": "source_revision",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`localRowId` TEXT NOT NULL, `volumeName` TEXT NOT NULL, `mediaStoreEpoch` TEXT NOT NULL, `mediaId` INTEGER NOT NULL, `observedVersion` TEXT, `observedSizeBytes` INTEGER NOT NULL, `observedModTimeSec` INTEGER NOT NULL, `revisionUuid` TEXT NOT NULL, `filename` TEXT NOT NULL, `folder` TEXT, `capturedMs` INTEGER, `expectedSha256` TEXT, `state` TEXT NOT NULL, `attempt` INTEGER NOT NULL, `nextRetryMs` INTEGER NOT NULL, `leaseExpiryMs` INTEGER, `receiptId` TEXT, `errorCode` TEXT, PRIMARY KEY(`localRowId`))",
+        "fields": [
+          {
+            "fieldPath": "localRowId",
+            "columnName": "localRowId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "volumeName",
+            "columnName": "volumeName",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mediaStoreEpoch",
+            "columnName": "mediaStoreEpoch",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "mediaId",
+            "columnName": "mediaId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "observedVersion",
+            "columnName": "observedVersion",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "observedSizeBytes",
+            "columnName": "observedSizeBytes",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "observedModTimeSec",
+            "columnName": "observedModTimeSec",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "revisionUuid",
+            "columnName": "revisionUuid",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "filename",
+            "columnName": "filename",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "folder",
+            "columnName": "folder",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "capturedMs",
+            "columnName": "capturedMs",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "expectedSha256",
+            "columnName": "expectedSha256",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "state",
+            "columnName": "state",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "attempt",
+            "columnName": "attempt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "nextRetryMs",
+            "columnName": "nextRetryMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "leaseExpiryMs",
+            "columnName": "leaseExpiryMs",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "receiptId",
+            "columnName": "receiptId",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "errorCode",
+            "columnName": "errorCode",
+            "affinity": "TEXT"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "localRowId"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_source_revision_revisionUuid",
+            "unique": true,
+            "columnNames": [
+              "revisionUuid"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_source_revision_revisionUuid` ON `${TABLE_NAME}` (`revisionUuid`)"
+          },
+          {
+            "name": "index_source_revision_state_nextRetryMs",
+            "unique": false,
+            "columnNames": [
+              "state",
+              "nextRetryMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_source_revision_state_nextRetryMs` ON `${TABLE_NAME}` (`state`, `nextRetryMs`)"
+          }
+        ]
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'cbb648877f9d3085de81b2ca76614d61')"
+    ]
+  }
+}

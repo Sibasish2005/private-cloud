@@ -1,0 +1,122 @@
+apply plugin: "com.android.application"
+apply plugin: "org.jetbrains.kotlin.android"
+apply plugin: "com.google.devtools.ksp"
+apply plugin: "com.facebook.react"
+
+def bundleDebug = providers.gradleProperty("privatePhotosBundleDebug").orNull == "true"
+
+react {
+    autolinkLibrariesWithApp()
+    if (bundleDebug) {
+        debuggableVariants = []
+    }
+}
+
+def enableProguardInReleaseBuilds = false
+def releaseStorePath = providers.environmentVariable("PRIVATE_PHOTOS_RELEASE_KEYSTORE").orNull
+def releaseStorePassword = providers.environmentVariable("PRIVATE_PHOTOS_RELEASE_STORE_PASSWORD").orNull
+def releaseKeyAlias = providers.environmentVariable("PRIVATE_PHOTOS_RELEASE_KEY_ALIAS").orNull
+def releaseKeyPassword = providers.environmentVariable("PRIVATE_PHOTOS_RELEASE_KEY_PASSWORD").orNull
+def releaseStore = releaseStorePath ? file(releaseStorePath) : null
+
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
+android {
+    ndkVersion rootProject.ext.ndkVersion
+    buildToolsVersion rootProject.ext.buildToolsVersion
+    compileSdk rootProject.ext.compileSdkVersion
+
+    namespace "com.privatephotos"
+    defaultConfig {
+        applicationId "com.privatephotos"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 1
+        versionName "0.1.0"
+    }
+    signingConfigs {
+        debug {
+            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+        release {
+            storeFile releaseStore
+            storePassword releaseStorePassword
+            keyAlias releaseKeyAlias
+            keyPassword releaseKeyPassword
+        }
+    }
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+            buildConfigField "boolean", "USE_METRO", (!bundleDebug).toString()
+        }
+        release {
+            signingConfig signingConfigs.release
+            buildConfigField "boolean", "USE_METRO", "false"
+            minifyEnabled enableProguardInReleaseBuilds
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+        }
+    }
+    testOptions {
+        unitTests {
+            includeAndroidResources = true
+        }
+    }
+    externalNativeBuild {
+        cmake {
+            buildStagingDirectory file("../../.cxx")
+        }
+    }
+}
+
+gradle.taskGraph.whenReady { graph ->
+    def signingTasks = ["assembleRelease", "bundleRelease", "packageRelease", "signReleaseBundle", "validateSigningRelease"]
+    if (!graph.allTasks.any { it.project == project && it.name in signingTasks }) {
+        return
+    }
+    if (!releaseStore?.isFile() || !releaseStorePassword || !releaseKeyAlias || !releaseKeyPassword) {
+        throw new GradleException("Set the PRIVATE_PHOTOS_RELEASE_* environment variables to sign a release.")
+    }
+    def checkout = rootProject.projectDir.toPath().resolve("../..").toFile().canonicalFile.toPath()
+    if (releaseStore.canonicalFile.toPath().startsWith(checkout)) {
+        throw new GradleException("Keep the production signing keystore outside the checkout.")
+    }
+    def signingStore = java.security.KeyStore.getInstance(releaseStore, releaseStorePassword.toCharArray())
+    def certificate = signingStore.getCertificate(releaseKeyAlias)
+    def debugStore = java.security.KeyStore.getInstance(file("debug.keystore"), "android".toCharArray())
+    if (!signingStore.isKeyEntry(releaseKeyAlias) ||
+        !(certificate instanceof java.security.cert.X509Certificate) ||
+        certificate.subjectX500Principal.name.contains("CN=Android Debug") ||
+        certificate.publicKey == debugStore.getCertificate("androiddebugkey").publicKey) {
+        throw new GradleException("Select a production signing key. Android debug certificates are invalid for release.")
+    }
+}
+
+dependencies {
+    implementation("com.facebook.react:react-android")
+    implementation("com.facebook.react:hermes-android")
+
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:${rootProject.ext.coroutinesVersion}")
+
+    implementation("androidx.room:room-runtime:${rootProject.ext.roomVersion}")
+    implementation("androidx.room:room-ktx:${rootProject.ext.roomVersion}")
+    ksp("androidx.room:room-compiler:${rootProject.ext.roomVersion}")
+
+    implementation("androidx.work:work-runtime-ktx:${rootProject.ext.workVersion}")
+    implementation("com.squareup.okhttp3:okhttp:${rootProject.ext.okhttpVersion}")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:${rootProject.ext.coroutinesVersion}")
+    testImplementation("androidx.room:room-testing:${rootProject.ext.roomVersion}")
+    testImplementation("androidx.work:work-testing:${rootProject.ext.workVersion}")
+    testImplementation("androidx.test:core-ktx:1.6.1")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("com.squareup.okhttp3:mockwebserver:${rootProject.ext.okhttpVersion}")
+    testImplementation("com.squareup.okhttp3:okhttp-tls:${rootProject.ext.okhttpVersion}")
+}

@@ -1,0 +1,55 @@
+# Private project documentation
+/docs/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Node.js
+node_modules/
+dist/
+build/
+.next/
+.vercel/
+
+# Rust
+target/
+
+# Android
+.gradle/
+.idea/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+**/android/app/build/
+**/android/build/
+.cxx/
+
+# Databases
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Private media and runtime data
+/data/
+/uploads/
+/storage/
+/backups/
+/logs/
+
+# Credentials
+*.pem
+*.key
+
+# Operating system
+.DS_Store
+Thumbs.db

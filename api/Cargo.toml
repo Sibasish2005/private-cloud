@@ -1,0 +1,51 @@
+[package]
+name = "private-photos-api"
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+
+[lib]
+name = "private_photos_api"
+path = "src/lib.rs"
+
+[[bin]]
+name = "private-photos-api"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["json", "query", "http1", "http2", "matched-path", "multipart"] }
+base64 = "0.22"
+fs2 = "0.4"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "service"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+ipnet = "2"
+multer = "3"
+rand = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12", "ring"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+subtle = "2"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+rcgen = "0.13"
