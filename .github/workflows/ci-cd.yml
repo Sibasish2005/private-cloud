@@ -1,0 +1,161 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-api:
+    name: Rust API (Clippy & Tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: api
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run Rust unit and integration tests
+        run: cargo test --locked
+
+  web-spa:
+    name: Web Dashboard (Typecheck, Tests & Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run Vitest suite
+        run: npm test
+
+      - name: Build production bundle
+        run: npm run build
+
+  android-app:
+    name: Android (Typecheck, Jest, Kotlin Unit Tests & Debug APK)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: android/package-lock.json
+
+      - name: Install JS dependencies
+        working-directory: android
+        run: npm ci
+
+      - name: Typecheck React Native app
+        working-directory: android
+        run: npm run typecheck
+
+      - name: Run Jest tests
+        working-directory: android
+        run: npm test
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Kotlin/Robolectric unit tests & assemble debug APK
+        working-directory: android/android
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --console=plain
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: private-photos-debug-apk
+          path: android/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+
+  deploy-ec2:
+    name: Deploy to EC2 (on main)
+    needs: [rust-api, web-spa, android-app]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    env:
+      EC2_HOST: ${{ secrets.EC2_HOST }}
+      EC2_USER: ${{ secrets.EC2_USER }}
+      EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+    steps:
+      - name: Check deployment secrets
+        id: check
+        run: |
+          if [ -z "$EC2_HOST" ] || [ -z "$EC2_USER" ] || [ -z "$EC2_SSH_KEY" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping deploy: set EC2_HOST, EC2_USER, and EC2_SSH_KEY in repository secrets to enable auto-deploy."
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy over SSH
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh -o StrictHostKeyChecking=accept-new -i ~/.ssh/deploy_key "${EC2_USER}@${EC2_HOST}" 'bash -s' <<'REMOTE'
+            set -euo pipefail
+            cd ~/private-cloud
+            git pull --ff-only origin main
+
+            cd ~/private-cloud/web
+            npm ci
+            npm run build
+
+            source "$HOME/.cargo/env"
+            cd ~/private-cloud/api
+            cargo build --release --locked -j 1
+
+            sudo systemctl stop private-photos
+            sudo cp ~/private-cloud/api/target/release/private-photos-api /opt/private-photos/releases/private-photos-api
+            sudo rm -rf /opt/private-photos/web-dist
+            sudo cp -r ~/private-cloud/web/dist /opt/private-photos/web-dist
+            sudo systemctl start private-photos
+            sudo systemctl is-active --quiet private-photos
+          REMOTE
