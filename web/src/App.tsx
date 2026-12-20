@@ -5,6 +5,7 @@ import { ApiClient, ApiClientError } from './api/client';
 import { DevicesPage } from './pages/DevicesPage';
 import { GalleryPage } from './pages/GalleryPage';
 import { OverviewPage } from './pages/OverviewPage';
+import { PhotoViewerPage } from './pages/PhotoViewerPage';
 import { StoragePage } from './pages/StoragePage';
 
 export function AppShell({ apiClient }: { apiClient: ApiClient }) {
@@ -165,6 +166,7 @@ export function AppShell({ apiClient }: { apiClient: ApiClient }) {
             <Route path="/overview" element={<OverviewPage apiClient={apiClient} enabled={connected} />} />
             <Route path="/devices" element={<DevicesPage apiClient={apiClient} enabled={connected} />} />
             <Route path="/gallery" element={<GalleryPage apiClient={apiClient} enabled={connected} />} />
+            <Route path="/gallery/:imageId" element={<PhotoViewerPage apiClient={apiClient} enabled={connected} />} />
             <Route path="/storage" element={<StoragePage apiClient={apiClient} enabled={connected} />} />
             <Route path="*" element={<Navigate to="/overview" replace />} />
           </Routes>

@@ -185,7 +185,8 @@ async fn root_fallback(
     if matches!(
         path,
         "/" | "/overview" | "/devices" | "/gallery" | "/storage"
-    ) {
+    ) || path.starts_with("/gallery/")
+    {
         return serve_static_file(web_dir, &web_dir.join("index.html"), "text/html; charset=utf-8", is_head);
     }
 

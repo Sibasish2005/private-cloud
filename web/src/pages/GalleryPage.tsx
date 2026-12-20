@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { ApiClient, ApiClientError } from '../api/client';
 import type { GalleryFilters, GalleryItemDto } from '../api/types';
@@ -342,7 +343,14 @@ export function GalleryPage({ apiClient, enabled }: GalleryPageProps) {
                   </p>
                 </div>
 
-                <div className="mt-3 pt-2">
+                <div className="mt-3 flex gap-2 pt-2">
+                  <Link
+                    to={`/gallery/${encodeURIComponent(item.image_id)}`}
+                    state={{ item }}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                  >
+                    Zoom
+                  </Link>
                   {isIntegrityBlocked ? (
                     <span className="inline-block rounded bg-red-100 px-2 py-1 text-xs font-medium text-red-800">
                       Original unavailable (integrity hold)
@@ -352,7 +360,7 @@ export function GalleryPage({ apiClient, enabled }: GalleryPageProps) {
                       type="button"
                       disabled={downloadingImageId !== null}
                       onClick={() => void handleDownloadOriginal(item)}
-                      className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-45"
+                      className="flex-1 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-45"
                     >
                       {downloadingImageId === item.image_id ? 'Downloading…' : 'Download original'}
                     </button>

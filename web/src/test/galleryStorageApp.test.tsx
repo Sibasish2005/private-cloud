@@ -415,4 +415,83 @@ describe('AppShell navigation and disconnect', () => {
     await waitFor(() => expect(queryClient.getQueryCache().getAll().length).toBe(0));
     expect(screen.getByRole('button', { name: /Connect/i })).toBeInTheDocument();
   });
+
+  it('opens individual photo zoom page and updates zoom level', async () => {
+    const user = userEvent.setup();
+    const createdUrls: string[] = [];
+    const revokedUrls: string[] = [];
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
+      const next = `blob:zoom-${createdUrls.length + 1}`;
+      createdUrls.push(next);
+      return next;
+    });
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(u => {
+      revokedUrls.push(u);
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/health')) {
+        return new Response(JSON.stringify({ state: 'ready', time: '2026-12-04T20:00:00Z' }), { status: 200 });
+      }
+      if (url.endsWith('/admin/devices?limit=100')) {
+        return new Response(JSON.stringify({ items: [], next_cursor: null }), { status: 200 });
+      }
+      if (url.includes('/admin/gallery?')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                image_id: 'img-zoom-1',
+                device_id: 'dev-1',
+                filename: 'sunset.webp',
+                folder: 'DCIM/Camera',
+                captured_at: '2026-12-04T12:00:00Z',
+                backed_up_at: '2026-12-04T12:01:00Z',
+                size_bytes: 2048,
+                mime_type: 'image/webp',
+                width: 1920,
+                height: 1080,
+                sha256: 'abc',
+                integrity: 'verified',
+              },
+            ],
+            next_cursor: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/admin/images/img-zoom-1/preview')) {
+        return new Response(new Blob(['p'], { type: 'image/jpeg' }), { status: 200 });
+      }
+      if (url.endsWith('/admin/images/img-zoom-1/original')) {
+        return new Response(new Blob(['full'], { type: 'image/webp' }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = new ApiClient({ baseUrl: '', fetchImpl: fetchMock });
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={['/gallery']}>
+          <AppShell apiClient={client} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const zoomLink = await screen.findByRole('link', { name: 'Zoom' });
+    await user.click(zoomLink);
+
+    expect(await screen.findByRole('heading', { name: 'sunset.webp' })).toBeInTheDocument();
+    expect(await screen.findByRole('img', { name: 'sunset.webp' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '100%' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Zoom in' }));
+    expect(screen.getByRole('button', { name: '125%' })).toBeInTheDocument();
+
+    unmount();
+    expect(revokedUrls.length).toBeGreaterThan(0);
+  });
 });
