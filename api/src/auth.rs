@@ -744,6 +744,24 @@ pub async fn security_and_trace_middleware(
                 return resp;
             }
         }
+        (Some(origin), RouteFamily::Unknown)
+            if state.config.web_dist_dir.is_some()
+                && matches!(method, Method::GET | Method::HEAD) =>
+        {
+            if state
+                .config
+                .is_allowed_origin_for_host(origin, host_hdr.as_deref())
+            {
+                HeaderValue::from_str(origin).ok()
+            } else {
+                let mut resp =
+                    ApiError::Forbidden("disallowed origin").into_response_with_request_id(request_id);
+                resp.headers_mut()
+                    .insert(header::VARY, HeaderValue::from_static("Origin"));
+                log_request(request_id, &method, "rejected_origin", resp.status(), start);
+                return resp;
+            }
+        }
         (Some(_), _) => {
             let resp = ApiError::Forbidden("cross-origin access is disallowed on this route")
                 .into_response_with_request_id(request_id);
