@@ -170,6 +170,8 @@ describe('DevicesPage', () => {
     renderWithQuery(<DevicesPage apiClient={client} enabled />, '/devices');
 
     expect(await screen.findByText('Pixel 9 <test>')).toBeInTheDocument();
+    expect(screen.getByText('Photos uploaded')).toBeInTheDocument();
+    expect(screen.getByText('5')).toBeInTheDocument();
     expect(screen.getByText(/Over 24h ago/i)).toBeInTheDocument();
     expect(screen.queryByText(/\bonline\b/i)).not.toBeInTheDocument();
 

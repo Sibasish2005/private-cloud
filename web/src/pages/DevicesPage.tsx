@@ -11,6 +11,20 @@ type DevicesPageProps = {
 
 const MAX_CURSOR_STACK = 25;
 
+function formatShortTimestamp(iso: string | null | undefined, emptyLabel = 'None'): string {
+  if (!iso) {
+    return emptyLabel;
+  }
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) {
+    return iso;
+  }
+  return new Date(ms).toLocaleString(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+}
+
 export function DevicesPage({ apiClient, enabled }: DevicesPageProps) {
   const queryClient = useQueryClient();
   const [cursorStack, setCursorStack] = useState<(string | null)[]>([null]);
@@ -196,15 +210,19 @@ export function DevicesPage({ apiClient, enabled }: DevicesPageProps) {
           <div className="mt-4 space-y-3">
             {query.data.items.map(device => {
               const recent = isWithin24Hours(device.last_seen_at);
+              const blockedCount = device.reported_blocked ?? 0;
               return (
                 <article
                   key={device.id}
-                  className="rounded-lg border border-slate-200 p-4"
+                  className="rounded-xl border border-slate-200 bg-slate-50/40 p-4"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                       <h3 className="text-base font-semibold text-slate-900">{device.display_name}</h3>
-                      <p className="font-mono text-xs text-slate-500">{device.id}</p>
+                      <p className="mt-0.5 text-xs text-slate-500" title={device.id}>
+                        Android {device.android_version} · App {device.app_version} ·{' '}
+                        <span className="font-mono">{device.id.slice(0, 8)}</span>
+                      </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <span
@@ -235,45 +253,63 @@ export function DevicesPage({ apiClient, enabled }: DevicesPageProps) {
                     </div>
                   </div>
 
-                  <dl className="mt-3 grid gap-2 text-xs text-slate-600 sm:grid-cols-2 lg:grid-cols-3">
-                    <div>
-                      <dt className="font-semibold text-slate-700">Versions</dt>
-                      <dd>
-                        Android {device.android_version} · App {device.app_version}
-                      </dd>
+                  <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <div className="rounded-lg border border-slate-200 bg-white p-3">
+                      <p className="text-xs font-medium text-slate-500">Photos uploaded</p>
+                      <p className="mt-1 text-xl font-bold text-slate-900">
+                        {device.completed_count.toLocaleString()}
+                      </p>
                     </div>
-                    <div>
-                      <dt className="font-semibold text-slate-700">Last contact</dt>
-                      <dd>{formatTimestamp(device.last_seen_at)}</dd>
+
+                    <div className="rounded-lg border border-slate-200 bg-white p-3">
+                      <p className="text-xs font-medium text-slate-500">Pending</p>
+                      <p className="mt-1 text-xl font-bold text-slate-900">
+                        {device.reported_pending !== null ? device.reported_pending.toLocaleString() : '—'}
+                      </p>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        {device.reported_state ? `Backup ${device.reported_state}` : 'No device report yet'}
+                        {blockedCount > 0 ? ` · ${blockedCount.toLocaleString()} blocked` : ''}
+                      </p>
                     </div>
-                    <div>
-                      <dt className="font-semibold text-slate-700">Last confirmed backup</dt>
-                      <dd>{formatTimestamp(device.last_success_at, 'No backups yet')}</dd>
+
+                    <div className="rounded-lg border border-slate-200 bg-white p-3">
+                      <p className="text-xs font-medium text-slate-500">Last backup</p>
+                      <p
+                        className="mt-1 text-sm font-semibold text-slate-900"
+                        title={device.last_success_at ?? undefined}
+                      >
+                        {formatShortTimestamp(device.last_success_at, 'No backups yet')}
+                      </p>
                     </div>
-                    <div>
-                      <dt className="font-semibold text-slate-700">Completed source receipts</dt>
-                      <dd>{device.completed_count}</dd>
+
+                    <div className="rounded-lg border border-slate-200 bg-white p-3">
+                      <p className="text-xs font-medium text-slate-500">Last contact</p>
+                      <p
+                        className="mt-1 text-sm font-semibold text-slate-900"
+                        title={device.last_seen_at}
+                      >
+                        {formatShortTimestamp(device.last_seen_at)}
+                      </p>
+                      <p className="mt-0.5 text-xs text-slate-500" title={device.enrolled_at}>
+                        Enrolled {formatShortTimestamp(device.enrolled_at)}
+                      </p>
                     </div>
-                    <div>
-                      <dt className="font-semibold text-slate-700">Enrolled / Revoked</dt>
-                      <dd>
-                        {formatTimestamp(device.enrolled_at)}
-                        {device.revoked_at ? ` · Revoked ${formatTimestamp(device.revoked_at)}` : ''}
-                      </dd>
+                  </div>
+
+                  {device.reported_error || device.revoked_at ? (
+                    <div className="mt-3 flex flex-wrap gap-3 text-xs text-amber-800">
+                      {device.reported_error ? (
+                        <span className="rounded bg-amber-100 px-2 py-1">
+                          Last error: {device.reported_error}
+                        </span>
+                      ) : null}
+                      {device.revoked_at ? (
+                        <span className="rounded bg-slate-200 px-2 py-1 text-slate-700" title={device.revoked_at}>
+                          Revoked {formatShortTimestamp(device.revoked_at)}
+                        </span>
+                      ) : null}
                     </div>
-                    <div>
-                      <dt className="font-semibold text-slate-700">Last reported phone state</dt>
-                      <dd>
-                        {device.reported_state
-                          ? `${device.reported_state} · pending ${device.reported_pending ?? 0}, blocked ${
-                              device.reported_blocked ?? 0
-                            }${device.reported_error ? ` (${device.reported_error})` : ''} as of ${formatTimestamp(
-                              device.reported_at,
-                            )}`
-                          : 'No device report yet'}
-                      </dd>
-                    </div>
-                  </dl>
+                  ) : null}
                 </article>
               );
             })}
