@@ -22,7 +22,7 @@ use crate::models::{
 };
 use crate::routes::{StrictPathUuid, StrictQuery};
 use crate::storage::{
-    canonical_path_from_storage_key, create_staging_file, map_io_storage_error,
+    create_staging_file, map_io_storage_error,
     publish_or_verify_existing, spawn_decoder, validate_staged_image, DB_FS_SAFETY_MARGIN_BYTES,
 };
 
@@ -407,7 +407,8 @@ async fn process_backup_upload(
     let sha_hex_clone = validated.sha256_hex.clone();
     let publish_state = state.clone();
     let runtime = tokio::runtime::Handle::current();
-    let publish_res = tokio::task::spawn_blocking(move || {
+    let mutation = state.admission.original_mutations.clone().lock_owned().await;
+    let (storage_key, _mutation) = tokio::task::spawn_blocking(move || {
         let _staging_cleanup = staging_cleanup;
         let result = publish_or_verify_existing(
             &staged_path,
@@ -420,23 +421,15 @@ async fn process_backup_upload(
             publish_state.admission.integrity_hold.store(true, Ordering::Release);
             runtime.block_on(publish_state.db.mark_image_corrupt_by_digest(&expected_sha))?;
         }
-        result
+        result.map(|(_, key, _)| (key, mutation))
     })
     .await
-    .map_err(|_| ApiError::Internal)?;
+    .map_err(|_| ApiError::Internal)??;
 
-    let (canon_path, storage_key, created_new) = publish_res?;
-
+    // Published originals survive holds, failed commits and cancelled requests.
+    // A retry verifies and reuses the existing bytes before creating a receipt.
+    state.admission.invalidate_fs_cache();
     if state.admission.integrity_hold.load(Ordering::Acquire) {
-        if created_new
-            && !state
-                .db
-                .has_image_by_sha256(&validated.sha256)
-                .await
-                .unwrap_or(true)
-        {
-            let _ = fs::remove_file(&canon_path);
-        }
         return Err(ApiError::IntegrityHold);
     }
 
@@ -444,7 +437,7 @@ async fn process_backup_upload(
     let new_image_id = Uuid::new_v4().hyphenated().to_string();
     let now_ms = now_utc_ms();
 
-    let commit_res = state
+    let receipt_row = state
         .db
         .commit_backup_receipt(
             &receipt_id,
@@ -462,23 +455,9 @@ async fn process_backup_upload(
             captured_ms,
             now_ms,
         )
-        .await;
-
-    let receipt_row = match commit_res {
-        Ok(r) => r,
-        Err(err) => {
-            if created_new && !state.db.has_image_by_sha256(&validated.sha256).await.unwrap_or(true) {
-                let _ = fs::remove_file(&canon_path);
-            }
-            return Err(err);
-        }
-    };
+        .await?;
 
     reservation.mark_published_committed();
-    state.admission.invalidate_fs_cache();
-
-    // Touch canonical path check helper reference so unused warnings never occur
-    let _ = canonical_path_from_storage_key;
     Ok((StatusCode::CREATED, Json(map_receipt_row(receipt_row)?)))
 }
 

@@ -287,6 +287,20 @@ export class ApiClient {
     return (await resp.json()) as DeviceDto;
   }
 
+  async reopenDevice(deviceId: string): Promise<DeviceDto> {
+    const resp = await this.executeRaw(`/admin/devices/${encodeURIComponent(deviceId)}/reopen`, {
+      method: 'PUT',
+      body: {},
+    });
+    return (await resp.json()) as DeviceDto;
+  }
+
+  async removeDevice(deviceId: string): Promise<void> {
+    await this.executeRaw(`/admin/devices/${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE',
+    });
+  }
+
   async fetchGallery(
     filters: GalleryFilters,
     cursor?: string | null,

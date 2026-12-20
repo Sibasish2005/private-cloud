@@ -32,6 +32,7 @@ export function DevicesPage({ apiClient, enabled }: DevicesPageProps) {
   const [issuedInvite, setIssuedInvite] = useState<CreateInvitationResponse | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<DeviceDto | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<DeviceDto | null>(null);
   const [revokeResultMsg, setRevokeResultMsg] = useState<string | null>(null);
 
   const currentCursor = cursorStack[cursorStack.length - 1] ?? null;
@@ -40,6 +41,7 @@ export function DevicesPage({ apiClient, enabled }: DevicesPageProps) {
     if (!enabled) {
       setIssuedInvite(null);
       setRevokeTarget(null);
+      setRemoveTarget(null);
       setCursorStack([null]);
     }
   }, [enabled]);
@@ -70,7 +72,32 @@ export function DevicesPage({ apiClient, enabled }: DevicesPageProps) {
     onSuccess: updated => {
       setRevokeTarget(null);
       setRevokeResultMsg(
-        `Revoked ${updated.display_name} (${updated.id}) at ${formatTimestamp(updated.revoked_at)}`,
+        `Revoked ${updated.display_name} — uploads blocked until you Re-open it.`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'devices'] });
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'overview'] });
+    },
+  });
+
+  const reopenMutation = useMutation({
+    mutationFn: (deviceId: string) => apiClient.reopenDevice(deviceId),
+    onSuccess: updated => {
+      setRevokeResultMsg(`Re-opened ${updated.display_name} — device can upload again.`);
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'devices'] });
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'overview'] });
+    },
+    onError: err => {
+      setRevokeResultMsg(err instanceof Error ? err.message : 'Unable to re-open device');
+    },
+  });
+
+  const removeMutation = useMutation({
+    mutationFn: (deviceId: string) => apiClient.removeDevice(deviceId),
+    onSuccess: (_res, deviceId) => {
+      const name = removeTarget?.display_name ?? deviceId;
+      setRemoveTarget(null);
+      setRevokeResultMsg(
+        `Removed ${name}. Its credentials were erased; the phone must reinstall/re-pair to connect again.`,
       );
       void queryClient.invalidateQueries({ queryKey: ['admin', 'devices'] });
       void queryClient.invalidateQueries({ queryKey: ['admin', 'overview'] });
@@ -152,13 +179,13 @@ export function DevicesPage({ apiClient, enabled }: DevicesPageProps) {
         <div
           role="dialog"
           aria-modal="true"
-          className="rounded-xl border-2 border-red-300 bg-red-50 p-5"
+          className="rounded-xl border-2 border-amber-300 bg-amber-50 p-5"
         >
-          <h3 className="text-base font-semibold text-red-950">Confirm permanent revocation</h3>
-          <p className="mt-1 text-sm text-red-900">
-            Revoke access for device <span className="font-semibold">{revokeTarget.display_name}</span> (
-            <span className="font-mono text-xs">{revokeTarget.id}</span>)? Existing backed-up originals stay intact,
-            and future uploads from this installation will be denied permanently.
+          <h3 className="text-base font-semibold text-amber-950">Confirm revoke (suspend)</h3>
+          <p className="mt-1 text-sm text-amber-900">
+            Suspend access for device <span className="font-semibold">{revokeTarget.display_name}</span> (
+            <span className="font-mono text-xs">{revokeTarget.id}</span>)? It will be blocked from sending any data
+            until you click <span className="font-semibold">Re-open</span>.
           </p>
           {revokeMutation.isError ? (
             <p className="mt-2 text-sm text-red-800">
@@ -170,7 +197,7 @@ export function DevicesPage({ apiClient, enabled }: DevicesPageProps) {
               type="button"
               disabled={revokeMutation.isPending}
               onClick={() => revokeMutation.mutate(revokeTarget.id)}
-              className="rounded-lg bg-red-700 px-4 py-2 text-sm font-medium text-white hover:bg-red-800 disabled:opacity-50"
+              className="rounded-lg bg-amber-700 px-4 py-2 text-sm font-medium text-white hover:bg-amber-800 disabled:opacity-50"
             >
               Confirm revoke
             </button>
@@ -178,6 +205,44 @@ export function DevicesPage({ apiClient, enabled }: DevicesPageProps) {
               type="button"
               disabled={revokeMutation.isPending}
               onClick={() => setRevokeTarget(null)}
+              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {removeTarget ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="rounded-xl border-2 border-red-300 bg-red-50 p-5"
+        >
+          <h3 className="text-base font-semibold text-red-950">Confirm permanent removal</h3>
+          <p className="mt-1 text-sm text-red-900">
+            Permanently remove device <span className="font-semibold">{removeTarget.display_name}</span> (
+            <span className="font-mono text-xs">{removeTarget.id}</span>)? Its credentials will be erased so the
+            user must reinstall or re-pair the app to connect again. Existing backed-up photos stay safe on the server.
+          </p>
+          {removeMutation.isError ? (
+            <p className="mt-2 text-sm text-red-800">
+              {(removeMutation.error as ApiClientError | Error).message}
+            </p>
+          ) : null}
+          <div className="mt-4 flex gap-3">
+            <button
+              type="button"
+              disabled={removeMutation.isPending}
+              onClick={() => removeMutation.mutate(removeTarget.id)}
+              className="rounded-lg bg-red-700 px-4 py-2 text-sm font-medium text-white hover:bg-red-800 disabled:opacity-50"
+            >
+              Confirm remove
+            </button>
+            <button
+              type="button"
+              disabled={removeMutation.isPending}
+              onClick={() => setRemoveTarget(null)}
               className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700"
             >
               Cancel
@@ -244,12 +309,34 @@ export function DevicesPage({ apiClient, enabled }: DevicesPageProps) {
                       {device.auth_status === 'active' ? (
                         <button
                           type="button"
-                          onClick={() => setRevokeTarget(device)}
-                          className="rounded-lg border border-red-300 bg-white px-3 py-1 text-xs font-semibold text-red-700 hover:bg-red-50"
+                          onClick={() => {
+                            setRemoveTarget(null);
+                            setRevokeTarget(device);
+                          }}
+                          className="rounded-lg border border-amber-300 bg-white px-3 py-1 text-xs font-semibold text-amber-800 hover:bg-amber-50"
                         >
                           Revoke
                         </button>
-                      ) : null}
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={reopenMutation.isPending}
+                          onClick={() => reopenMutation.mutate(device.id)}
+                          className="rounded-lg border border-emerald-300 bg-white px-3 py-1 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+                        >
+                          Re-open
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRevokeTarget(null);
+                          setRemoveTarget(device);
+                        }}
+                        className="rounded-lg border border-red-300 bg-white px-3 py-1 text-xs font-semibold text-red-700 hover:bg-red-50"
+                      >
+                        Remove
+                      </button>
                     </div>
                   </div>
 

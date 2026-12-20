@@ -183,11 +183,15 @@ describe('DevicesPage', () => {
     // Revoke requires explicit target confirmation before issuing PUT
     await user.click(screen.getByRole('button', { name: /^Revoke$/i }));
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
-    expect(screen.getByText(/Confirm permanent revocation/i)).toBeInTheDocument();
+    expect(screen.getByText(/Confirm revoke \(suspend\)/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /Confirm revoke/i }));
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(true);
     });
+
+    // Remove requires explicit confirmation before issuing DELETE
+    await user.click(screen.getByRole('button', { name: /^Remove$/i }));
+    expect(screen.getByText(/Confirm permanent removal/i)).toBeInTheDocument();
   });
 });

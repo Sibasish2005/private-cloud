@@ -942,7 +942,7 @@ async fn failure_injection_startup_recovery_integrity_hold_and_isolated_restore_
 
     let state2 = build_app_state(cfg.clone(), make_resolver()).await.unwrap();
     assert!(!stale_stage.exists());
-    assert!(!orphan_path.exists());
+    assert_eq!(std::fs::read(&orphan_path).unwrap(), b"uncommitted-orphan");
 
     // Detect same-size damage during duplicate publication, then verify the hold survives startup.
     std::fs::write(&canon_path, vec![0; jpg.len()]).unwrap();

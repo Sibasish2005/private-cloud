@@ -361,7 +361,8 @@ impl Database {
                             d.reported_state, d.reported_pending, d.reported_blocked,
                             d.reported_error, d.reported_ms
                      FROM devices d
-                     WHERE (d.enrolled_ms < ?1) OR (d.enrolled_ms = ?1 AND d.id < ?2)
+                     WHERE d.auth_status != 'removed'
+                       AND ((d.enrolled_ms < ?1) OR (d.enrolled_ms = ?1 AND d.id < ?2))
                      ORDER BY d.enrolled_ms DESC, d.id DESC
                      LIMIT ?3",
                 )
@@ -381,6 +382,7 @@ impl Database {
                             d.reported_state, d.reported_pending, d.reported_blocked,
                             d.reported_error, d.reported_ms
                      FROM devices d
+                     WHERE d.auth_status != 'removed'
                      ORDER BY d.enrolled_ms DESC, d.id DESC
                      LIMIT ?1",
                 )
@@ -422,10 +424,44 @@ impl Database {
         }
     }
 
+    pub async fn reopen_device(&self, device_id: &str) -> Result<Option<DeviceRow>, ApiError> {
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = reopen_device_inner(tx.conn(), device_id).await;
+        match res {
+            Ok(opt) => {
+                tx.commit().await?;
+                Ok(opt)
+            }
+            Err(e) => {
+                tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn remove_device(
+        &self,
+        device_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, ApiError> {
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let res = remove_device_inner(tx.conn(), device_id, now_ms).await;
+        match res {
+            Ok(removed) => {
+                tx.commit().await?;
+                Ok(removed)
+            }
+            Err(e) => {
+                tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
     pub async fn get_overview_stats(&self, recent_cutoff_ms: i64) -> Result<OverviewDbStats, ApiError> {
         let row = sqlx::query(
             "SELECT
-                (SELECT COUNT(*) FROM devices) AS device_count,
+                (SELECT COUNT(*) FROM devices WHERE auth_status != 'removed') AS device_count,
                 (SELECT COUNT(*) FROM devices WHERE auth_status = 'active' AND last_seen_ms >= ?1) AS recent_device_count,
                 (SELECT COUNT(*) FROM images WHERE integrity = 'verified') AS verified_image_count,
                 (SELECT COALESCE(SUM(size_bytes), 0) FROM images) AS original_bytes,
@@ -835,17 +871,23 @@ impl Database {
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let mut deleted = Vec::with_capacity(image_ids.len());
         for image_id in image_ids {
-            let storage_key: Option<String> = sqlx::query_scalar(
-                "SELECT storage_key FROM images WHERE id = ?",
+            let image: Option<(String, Vec<u8>)> = sqlx::query_as(
+                "SELECT storage_key, sha256 FROM images WHERE id = ?",
             )
             .bind(image_id)
             .fetch_optional(tx.conn())
             .await
             .map_err(|_| ApiError::Internal)?;
 
-            let Some(storage_key) = storage_key else {
+            let Some((storage_key, digest)) = image else {
                 continue;
             };
+            // Refuse the whole operation if a stale key points at a different photo.
+            let sha_hex = crate::models::encode_sha256_lowercase_hex(&digest);
+            if digest.len() != 32 || storage_key != crate::storage::derive_storage_key(&sha_hex) {
+                tx.rollback().await;
+                return Err(ApiError::IntegrityHold);
+            }
 
             sqlx::query("DELETE FROM device_images WHERE image_id = ?")
                 .bind(image_id)
@@ -860,7 +902,7 @@ impl Database {
                 .map_err(|_| ApiError::Internal)?;
 
             if res.rows_affected() > 0 {
-                deleted.push((image_id.clone(), storage_key));
+                deleted.push((image_id.clone(), sha_hex));
             }
         }
         tx.commit().await?;
@@ -1183,7 +1225,7 @@ async fn revoke_device_inner(
                 d.reported_state, d.reported_pending, d.reported_blocked,
                 d.reported_error, d.reported_ms
          FROM devices d
-         WHERE d.id = ?1",
+         WHERE d.id = ?1 AND d.auth_status != 'removed'",
     )
     .bind(device_id)
     .fetch_optional(&mut *conn)
@@ -1197,7 +1239,7 @@ async fn revoke_device_inner(
     if device.auth_status == "active" {
         sqlx::query(
             "UPDATE devices
-             SET auth_status = 'revoked', revoked_ms = ?1, token_digest = NULL
+             SET auth_status = 'revoked', revoked_ms = ?1
              WHERE id = ?2 AND auth_status = 'active'",
         )
         .bind(now_ms)
@@ -1209,6 +1251,75 @@ async fn revoke_device_inner(
         device.revoked_ms = Some(now_ms);
     }
     Ok(Some(device))
+}
+
+async fn reopen_device_inner(
+    conn: &mut SqliteConnection,
+    device_id: &str,
+) -> Result<Option<DeviceRow>, ApiError> {
+    let existing = sqlx::query(
+        "SELECT d.id, d.display_name, d.android_version, d.app_version,
+                d.enrolled_ms, d.last_seen_ms, d.last_success_ms,
+                d.auth_status, d.revoked_ms,
+                (d.token_digest IS NOT NULL) AS has_token,
+                (SELECT COUNT(*) FROM device_images di WHERE di.device_id = d.id) AS completed_count,
+                d.reported_state, d.reported_pending, d.reported_blocked,
+                d.reported_error, d.reported_ms
+         FROM devices d
+         WHERE d.id = ?1 AND d.auth_status != 'removed'",
+    )
+    .bind(device_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|_| ApiError::Internal)?;
+
+    let Some(row) = existing else {
+        return Ok(None);
+    };
+    let has_token: i64 = row.get("has_token");
+    let mut device = row_to_device(row);
+    if device.auth_status == "revoked" {
+        if has_token == 0 {
+            return Err(ApiError::Conflict(
+                "device credential was erased and must re-enroll",
+            ));
+        }
+        sqlx::query(
+            "UPDATE devices
+             SET auth_status = 'active', revoked_ms = NULL
+             WHERE id = ?1 AND auth_status = 'revoked'",
+        )
+        .bind(device_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| match err {
+            sqlx::Error::Database(db_err) if db_err.is_unique_violation() => {
+                ApiError::Conflict("another active device is already using this peer")
+            }
+            _ => ApiError::Internal,
+        })?;
+        device.auth_status = "active".to_string();
+        device.revoked_ms = None;
+    }
+    Ok(Some(device))
+}
+
+async fn remove_device_inner(
+    conn: &mut SqliteConnection,
+    device_id: &str,
+    now_ms: i64,
+) -> Result<bool, ApiError> {
+    let res = sqlx::query(
+        "UPDATE devices
+         SET auth_status = 'removed', revoked_ms = ?1, token_digest = NULL
+         WHERE id = ?2 AND auth_status != 'removed'",
+    )
+    .bind(now_ms)
+    .bind(device_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    Ok(res.rows_affected() > 0)
 }
 
 #[allow(clippy::too_many_arguments)]

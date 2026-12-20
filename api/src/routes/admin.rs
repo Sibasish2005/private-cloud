@@ -31,7 +31,7 @@ use crate::models::{
 use crate::routes::device::{compute_headroom, evaluate_acceptance};
 use crate::routes::{StrictPathUuid, StrictQuery};
 use crate::storage::{
-    canonical_path_from_storage_key, derive_preview_path, generate_preview_jpeg,
+    canonical_path_from_storage_key, derive_preview_path, derive_storage_key, generate_preview_jpeg,
     MAX_PREVIEW_BYTES,
 };
 
@@ -218,6 +218,31 @@ pub async fn put_device_revocation(
         return Err(ApiError::NotFound);
     };
     Ok(Json(map_device_row(row)?))
+}
+
+pub async fn put_device_reopen(
+    _owner: OwnerPrincipal,
+    State(state): State<Arc<AppState>>,
+    StrictPathUuid(device_id): StrictPathUuid,
+    StrictJson(_body): StrictJson<EmptyObject>,
+) -> Result<Json<DeviceDto>, ApiError> {
+    let device_id_str = device_id.hyphenated().to_string();
+    let Some(row) = state.db.reopen_device(&device_id_str).await? else {
+        return Err(ApiError::NotFound);
+    };
+    Ok(Json(map_device_row(row)?))
+}
+
+pub async fn delete_device(
+    _owner: OwnerPrincipal,
+    State(state): State<Arc<AppState>>,
+    StrictPathUuid(device_id): StrictPathUuid,
+) -> Result<StatusCode, ApiError> {
+    let device_id_str = device_id.hyphenated().to_string();
+    if !state.db.remove_device(&device_id_str, now_utc_ms()).await? {
+        return Err(ApiError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn get_overview(
@@ -439,7 +464,7 @@ pub async fn get_gallery(
 }
 
 async fn perform_delete_images(
-    state: &AppState,
+    state: &Arc<AppState>,
     image_ids: &[String],
 ) -> Result<DeleteImagesResponse, ApiError> {
     if image_ids.is_empty() {
@@ -449,13 +474,30 @@ async fn perform_delete_images(
         });
     }
 
+    // A concurrent re-upload must never reuse a file between catalog deletion
+    // and unlink. Keep the guard in the worker even if the client disconnects.
+    let mutation = state.admission.original_mutations.clone().lock_owned().await;
     let deleted = state.db.delete_images_by_ids(image_ids).await?;
-    let mut deleted_ids = Vec::with_capacity(deleted.len());
+    let state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || {
+        let _mutation = mutation;
+        remove_owner_selected_files(&state, deleted)
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?
+}
 
-    for (id, storage_key) in deleted {
-        let rel_key = storage_key.strip_prefix("objects/").unwrap_or(&storage_key);
-        let object_path = state.config.objects_dir.join(rel_key);
-        if let Err(err) = tokio::fs::remove_file(&object_path).await {
+fn remove_owner_selected_files(
+    state: &AppState,
+    deleted: Vec<(String, String)>,
+) -> Result<DeleteImagesResponse, ApiError> {
+    let mut deleted_ids = Vec::with_capacity(deleted.len());
+    for (id, sha_hex) in deleted {
+        let object_path = canonical_path_from_storage_key(
+            &state.config.objects_dir,
+            &derive_storage_key(&sha_hex),
+        )?;
+        if let Err(err) = fs::remove_file(&object_path) {
             if err.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(
                     image_id = %id,
@@ -466,10 +508,10 @@ async fn perform_delete_images(
             }
         }
 
-        let preview_path = state.config.previews_dir.join(format!("{id}.jpg"));
-        if let Ok(meta) = tokio::fs::symlink_metadata(&preview_path).await {
+        let preview_path = derive_preview_path(&state.config.previews_dir, &sha_hex);
+        if let Ok(meta) = fs::symlink_metadata(&preview_path) {
             let prev_len = i64::try_from(meta.len()).unwrap_or(0);
-            if tokio::fs::remove_file(&preview_path).await.is_ok() && prev_len > 0 {
+            if fs::remove_file(&preview_path).is_ok() && prev_len > 0 {
                 state.admission.adjust_preview_bytes(-prev_len);
             }
         }

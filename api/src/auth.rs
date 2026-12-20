@@ -423,6 +423,9 @@ pub async fn authenticate_device(
         return Err(ApiError::Forbidden("credential does not match tailnet peer"));
     }
 
+    if row.auth_status == "removed" {
+        return Err(ApiError::InvalidCredential("device removed"));
+    }
     if row.auth_status == "revoked" {
         return Err(ApiError::Revoked);
     }

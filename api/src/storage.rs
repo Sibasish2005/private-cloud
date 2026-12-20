@@ -54,7 +54,7 @@ pub struct ValidatedImage {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReconcileReport {
     pub removed_staging: usize,
-    pub removed_orphan_objects: usize,
+    pub retained_orphan_objects: usize,
     pub integrity_incidents: usize,
 }
 
@@ -67,6 +67,8 @@ pub struct ReservationState {
 }
 
 pub struct AdmissionManager {
+    // Protect publication through receipt commit and owner deletion through unlink.
+    pub(crate) original_mutations: Arc<tokio::sync::Mutex<()>>,
     ingest_sem: Arc<Semaphore>,
     decoder_sem: Arc<Semaphore>,
     read_sem: Arc<Semaphore>,
@@ -130,6 +132,7 @@ impl Drop for ReservationGuard {
 impl AdmissionManager {
     pub fn new(initial_preview_bytes: i64) -> Self {
         Self {
+            original_mutations: Arc::new(tokio::sync::Mutex::new(())),
             ingest_sem: Arc::new(Semaphore::new(1)),
             decoder_sem: Arc::new(Semaphore::new(1)),
             read_sem: Arc::new(Semaphore::new(2)),
@@ -428,14 +431,16 @@ fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_dir(path: &Path) {
-    if let Ok(dir) = File::open(path) {
-        let _ = dir.sync_all();
-    }
+fn sync_dir(path: &Path) -> Result<(), ApiError> {
+    File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| map_io_storage_error(&e))
 }
 
 #[cfg(not(unix))]
-fn sync_dir(_path: &Path) {}
+fn sync_dir(_path: &Path) -> Result<(), ApiError> {
+    Ok(())
+}
 
 pub fn validate_staged_image(
     path: &Path,
@@ -974,7 +979,7 @@ pub fn generate_preview_jpeg(
         map_io_storage_error(&e)
     })?;
     if let Some(parent) = preview_path.parent() {
-        sync_dir(parent);
+        sync_dir(parent)?;
     }
 
     Ok(encoded.len() as u64)
@@ -1022,12 +1027,6 @@ pub fn publish_or_verify_existing(
     let shard2 = shard1.join(&sha256_hex[2..4]);
     let canon_path = shard2.join(sha256_hex);
 
-    if fs::symlink_metadata(&canon_path).is_ok() {
-        let _ = fs::remove_file(staging_path);
-        hash_and_verify_file(&canon_path, expected_size, expected_sha256)?;
-        return Ok((canon_path, storage_key, false));
-    }
-
     create_private_dir_all(&shard2).map_err(|e| map_io_storage_error(&e))?;
     let staged_file = OpenOptions::new()
         .read(true)
@@ -1039,82 +1038,22 @@ pub fn publish_or_verify_existing(
         .map_err(|e| map_io_storage_error(&e))?;
     drop(staged_file);
 
-    match fs::hard_link(staging_path, &canon_path) {
-        Ok(()) => {
-            let _ = fs::remove_file(staging_path);
-            sync_dir(&shard2);
-            sync_dir(&shard1);
-            sync_dir(objects_dir);
-            Ok((canon_path, storage_key, true))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = fs::remove_file(staging_path);
+    // Move the fully synced staging file without replacing any published original.
+    // On failure TempPath can only clean up the private staging path.
+    let staged = tempfile::TempPath::try_from_path(staging_path)
+        .map_err(|e| map_io_storage_error(&e))?;
+    let created = match staged.persist_noclobber(&canon_path) {
+        Ok(()) => true,
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
             hash_and_verify_file(&canon_path, expected_size, expected_sha256)?;
-            Ok((canon_path, storage_key, false))
+            false
         }
-        #[cfg(not(unix))]
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
-            ) =>
-        {
-            publish_windows_noreplace_fallback(
-                staging_path,
-                &canon_path,
-                &storage_key,
-                expected_size,
-                expected_sha256,
-            )
-        }
-        Err(e) => {
-            let _ = fs::remove_file(staging_path);
-            Err(map_io_storage_error(&e))
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn publish_windows_noreplace_fallback(
-    staging_path: &Path,
-    canon_path: &Path,
-    storage_key: &str,
-    expected_size: i64,
-    expected_sha256: &[u8; 32],
-) -> Result<(PathBuf, String, bool), ApiError> {
-    let mut dst = match OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(canon_path)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = fs::remove_file(staging_path);
-            hash_and_verify_file(canon_path, expected_size, expected_sha256)?;
-            return Ok((canon_path.to_path_buf(), storage_key.to_string(), false));
-        }
-        Err(e) => {
-            let _ = fs::remove_file(staging_path);
-            return Err(map_io_storage_error(&e));
-        }
+        Err(e) => return Err(map_io_storage_error(&e.error)),
     };
-
-    let copy_res = (|| -> std::io::Result<()> {
-        let mut src = File::open(staging_path)?;
-        std::io::copy(&mut src, &mut dst)?;
-        dst.sync_all()?;
-        Ok(())
-    })();
-
-    drop(dst);
-    let _ = fs::remove_file(staging_path);
-
-    if let Err(e) = copy_res {
-        let _ = fs::remove_file(canon_path);
-        return Err(map_io_storage_error(&e));
-    }
-
-    Ok((canon_path.to_path_buf(), storage_key.to_string(), true))
+    sync_dir(&shard2)?;
+    sync_dir(&shard1)?;
+    sync_dir(objects_dir)?;
+    Ok((canon_path, storage_key, created))
 }
 
 pub fn canonical_path_from_storage_key(
@@ -1262,7 +1201,8 @@ pub async fn reconcile_on_startup(
         }
     }
 
-    // 3. Reclaim confirmed unreferenced canonical objects (never delete unexpected files if DB has incidents)
+    // A restored catalog can be older than the files. Leave unreferenced originals
+    // in place so a matching catalog or upload can recover them.
     if report.integrity_incidents == 0 {
         let mut stack = vec![objects_dir.to_path_buf()];
         while let Some(cur) = stack.pop() {
@@ -1290,13 +1230,21 @@ pub async fn reconcile_on_startup(
                             .join(&name[0..2])
                             .join(&name[2..4])
                             .join(name);
-                        if expected == p && !db.has_image_by_sha256(&sha_bytes).await? && fs::remove_file(&p).is_ok() {
-                            report.removed_orphan_objects += 1;
+                        if expected == p && !db.has_image_by_sha256(&sha_bytes).await? {
+                            report.retained_orphan_objects += 1;
                         }
                     }
                 }
             }
         }
+    }
+
+    if report.retained_orphan_objects > 0 {
+        warn!(
+            event = "reconcile_retained_originals",
+            count = report.retained_orphan_objects,
+            "Preserved originals missing from the catalog. Check the database snapshot."
+        );
     }
 
     if report.integrity_incidents > 0 {

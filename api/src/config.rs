@@ -305,11 +305,19 @@ impl AppConfig {
         ensure_private_dir(&self.previews_dir)?;
 
         let canon_root = fs::canonicalize(&self.data_root).map_err(|_| ConfigError::Io("data_root"))?;
+        let originals = fs::canonicalize(&self.objects_dir).map_err(|_| ConfigError::Io("objects"))?;
         for child in [db_parent, &self.objects_dir, &self.staging_dir, &self.previews_dir] {
             let canon_child = fs::canonicalize(child).map_err(|_| ConfigError::Io("storage subdir"))?;
             if !canon_child.starts_with(&canon_root) {
                 return Err(ConfigError::Invalid(
                     "storage and database directories must stay inside data_root",
+                ));
+            }
+            if (child == self.staging_dir || child == self.previews_dir)
+                && (canon_child.starts_with(&originals) || originals.starts_with(&canon_child))
+            {
+                return Err(ConfigError::Invalid(
+                    "staging and preview cleanup must be separate from originals",
                 ));
             }
         }
@@ -665,6 +673,13 @@ mod tests {
             web_dist_dir: None,
         };
         assert!(base.validate().is_ok());
+
+        let mut overlap = base.clone();
+        overlap.previews_dir = base.data_root.clone();
+        assert!(overlap.validate().is_err());
+        let mut overlap = base.clone();
+        overlap.staging_dir = base.objects_dir.clone();
+        assert!(overlap.validate().is_err());
 
         // TLS cert pointing to a directory fails
         let mut dir_cert = base.clone();

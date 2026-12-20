@@ -752,10 +752,10 @@ async fn multipart_bounds_invalid_media_busy_quota_and_reconciliation() {
     drop(router);
     drop(state);
 
-    // First restart with healthy DB cleans staging & orphan object
+    // Clean abandoned staging files, but keep all published objects.
     let state2 = build_app_state(cfg.clone(), make_resolver()).await.unwrap();
     assert!(!orphan_stage.exists());
-    assert!(!orphan_obj.exists());
+    assert_eq!(std::fs::read(&orphan_obj).unwrap(), b"orphan");
     drop(state2);
 
     // Delete committed canonical object -> restart marks missing & activates integrity_hold
@@ -1121,6 +1121,96 @@ async fn exif_preservation_preview_orientation_extra_parts_paused_revoked_and_re
 }
 
 #[tokio::test]
+async fn older_catalog_keeps_newer_original_across_restarts_and_retry() {
+    let dir = TempDir::new().unwrap();
+    let (cert, key) = write_test_tls_certs(dir.path());
+    let mut cfg = make_test_config(dir.path(), &cert, &key);
+    let state = build_app_state(cfg.clone(), make_resolver()).await.unwrap();
+    let router = build_router(state.clone());
+    let phone = enroll(&router, PHONE1_IP, PHONE1_NODE, "Pixel").await;
+
+    // Simulate a database-only rollback without modifying the newer database.
+    cfg.db_path = cfg.db_path.with_file_name("earlier.sqlite");
+    sqlx::query("VACUUM INTO ?1")
+        .bind(cfg.db_path.to_str().unwrap())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+
+    let photo = make_jpeg(64, 48, 15);
+    let sha = encode_sha256_lowercase_hex(&Sha256::digest(&photo));
+    let path = cfg.data_root.join(derive_storage_key(&sha));
+    let source = Uuid::new_v4().to_string();
+    let (status, _, _) = put_backup_helper(
+        &router, PHONE1_IP, &phone, &source, "keep.jpg", None, None, "image/jpeg", &photo,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    drop(router);
+    state.db.pool().close().await;
+    drop(state);
+
+    for _ in 0..2 {
+        let restarted = build_app_state(cfg.clone(), make_resolver()).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), photo);
+        assert_eq!(restarted.db.get_used_original_bytes().await.unwrap(), 0);
+        restarted.db.pool().close().await;
+    }
+
+    let state = build_app_state(cfg, make_resolver()).await.unwrap();
+    let router = build_router(state.clone());
+    let (status, _, receipt) = put_backup_helper(
+        &router, PHONE1_IP, &phone, &source, "keep.jpg", None, None, "image/jpeg", &photo,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(receipt["sha256"], sha);
+    assert_eq!(std::fs::read(path).unwrap(), photo);
+    assert_eq!(state.db.get_used_original_bytes().await.unwrap(), photo.len() as i64);
+}
+
+#[tokio::test]
+async fn failed_receipt_commit_keeps_published_original_for_retry() {
+    let dir = TempDir::new().unwrap();
+    let (cert, key) = write_test_tls_certs(dir.path());
+    let cfg = make_test_config(dir.path(), &cert, &key);
+    let state = build_app_state(cfg.clone(), make_resolver()).await.unwrap();
+    let router = build_router(state.clone());
+    let phone = enroll(&router, PHONE1_IP, PHONE1_NODE, "Pixel").await;
+    let photo = make_jpeg(48, 36, 17);
+    let sha = encode_sha256_lowercase_hex(&Sha256::digest(&photo));
+    let path = cfg.data_root.join(derive_storage_key(&sha));
+    let source = Uuid::new_v4().to_string();
+
+    sqlx::query(
+        "CREATE TRIGGER fail_receipt BEFORE INSERT ON device_images
+         BEGIN SELECT RAISE(ABORT, 'simulated receipt failure'); END",
+    )
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+    let (status, _, _) = put_backup_helper(
+        &router, PHONE1_IP, &phone, &source, "retry.jpg", None, None, "image/jpeg", &photo,
+    )
+    .await;
+    assert!(!status.is_success());
+    assert_eq!(state.db.get_used_original_bytes().await.unwrap(), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), photo);
+
+    sqlx::query("DROP TRIGGER fail_receipt")
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    let (status, _, receipt) = put_backup_helper(
+        &router, PHONE1_IP, &phone, &source, "retry.jpg", None, None, "image/jpeg", &photo,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(receipt["sha256"], sha);
+    assert_eq!(std::fs::read(path).unwrap(), photo);
+}
+
+#[tokio::test]
 async fn owner_can_delete_images_single_and_batch_and_phone_cannot() {
     let dir = TempDir::new().unwrap();
     let (cert, key) = write_test_tls_certs(dir.path());
@@ -1188,6 +1278,38 @@ async fn owner_can_delete_images_single_and_batch_and_phone_cannot() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
+    // An inconsistent catalog must not redirect an owner deletion to a retained file.
+    // The valid first selection must also survive the rejected batch.
+    let other_key = derive_storage_key(&"a".repeat(64));
+    let other_file = cfg.data_root.join(&other_key);
+    std::fs::create_dir_all(other_file.parent().unwrap()).unwrap();
+    std::fs::write(&other_file, b"retained original").unwrap();
+    let second_key = derive_storage_key(&encode_sha256_lowercase_hex(&Sha256::digest(&img2)));
+    sqlx::query("UPDATE images SET storage_key = ? WHERE id = ?")
+        .bind(&other_key)
+        .bind(&image_ids[1])
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    let (st, _, _) = send_json(
+        &router,
+        OWNER_IP,
+        Method::POST,
+        "/api/v1/admin/images/batch-delete",
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        Some(json!({ "image_ids": [&image_ids[0], &image_ids[1]] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(&other_file).unwrap(), b"retained original");
+    assert_eq!(state.db.list_images_for_reconciliation().await.unwrap().len(), 3);
+    sqlx::query("UPDATE images SET storage_key = ? WHERE id = ?")
+        .bind(&second_key)
+        .bind(&image_ids[1])
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+
     // Owner deletes single image
     let img1_sha = encode_sha256_lowercase_hex(&Sha256::digest(&img1));
     let img1_canon = cfg
@@ -1207,6 +1329,7 @@ async fn owner_can_delete_images_single_and_batch_and_phone_cannot() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(del1["deleted_count"], 1);
     assert!(!img1_canon.exists());
+    assert_eq!(std::fs::read(cfg.data_root.join(&second_key)).unwrap(), img2);
 
     // Deleting the same image again returns 404
     let (st, _, _) = send_json(
@@ -1232,6 +1355,8 @@ async fn owner_can_delete_images_single_and_batch_and_phone_cannot() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(del_batch["deleted_count"], 2);
+    assert!(!cfg.data_root.join(&second_key).exists());
+    assert_eq!(std::fs::read(&other_file).unwrap(), b"retained original");
 
     let (st, _, g_after) = send_json(
         &router,
@@ -1245,4 +1370,145 @@ async fn owner_can_delete_images_single_and_batch_and_phone_cannot() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(g_after["total_count"], 0);
     assert_eq!(g_after["items"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn owner_can_revoke_reopen_and_remove_device() {
+    let dir = TempDir::new().unwrap();
+    let (cert, key) = write_test_tls_certs(dir.path());
+    let cfg = make_test_config(dir.path(), &cert, &key);
+    let state = build_app_state(cfg.clone(), make_resolver()).await.unwrap();
+    let router = build_router(state.clone());
+    let p1_bearer = enroll(&router, PHONE1_IP, PHONE1_NODE, "Pixel Suspend").await;
+    let p1_id = p1_bearer
+        .strip_prefix("Bearer ")
+        .unwrap()
+        .split('.')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 1. Upload one photo while active
+    let img1 = make_jpeg(32, 32, 50);
+    let sk1 = Uuid::new_v4().hyphenated().to_string();
+    let (st, _, _) = put_backup_helper(
+        &router,
+        PHONE1_IP,
+        &p1_bearer,
+        &sk1,
+        "keep.jpg",
+        Some("DCIM/Camera"),
+        None,
+        "image/jpeg",
+        &img1,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 2. Revoke -> upload blocked with 403 revoked
+    let (st, _, rev_dto) = send_json(
+        &router,
+        OWNER_IP,
+        Method::PUT,
+        &format!("/api/v1/admin/devices/{p1_id}/revocation"),
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rev_dto["auth_status"], "revoked");
+
+    let sk2 = Uuid::new_v4().hyphenated().to_string();
+    let (st, _, err_rev) = put_backup_helper(
+        &router,
+        PHONE1_IP,
+        &p1_bearer,
+        &sk2,
+        "blocked.jpg",
+        Some("DCIM/Camera"),
+        None,
+        "image/jpeg",
+        &make_jpeg(34, 34, 60),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(err_rev["error"]["code"], "revoked");
+
+    // 3. Re-open -> same phone credential works again
+    let (st, _, reopen_dto) = send_json(
+        &router,
+        OWNER_IP,
+        Method::PUT,
+        &format!("/api/v1/admin/devices/{p1_id}/reopen"),
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reopen_dto["auth_status"], "active");
+
+    let (st, _, _) = put_backup_helper(
+        &router,
+        PHONE1_IP,
+        &p1_bearer,
+        &sk2,
+        "resumed.jpg",
+        Some("DCIM/Camera"),
+        None,
+        "image/jpeg",
+        &make_jpeg(34, 34, 60),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 4. Remove -> device disappears from /admin/devices, phone gets 401, photos stay in gallery
+    let (st, _, _) = send_json(
+        &router,
+        OWNER_IP,
+        Method::DELETE,
+        &format!("/api/v1/admin/devices/{p1_id}"),
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, _, devs) = send_json(
+        &router,
+        OWNER_IP,
+        Method::GET,
+        "/api/v1/admin/devices",
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(devs["items"].as_array().unwrap().len(), 0);
+
+    let sk3 = Uuid::new_v4().hyphenated().to_string();
+    let (st, _, _) = put_backup_helper(
+        &router,
+        PHONE1_IP,
+        &p1_bearer,
+        &sk3,
+        "after-remove.jpg",
+        Some("DCIM/Camera"),
+        None,
+        "image/jpeg",
+        &make_jpeg(36, 36, 70),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _, gal) = send_json(
+        &router,
+        OWNER_IP,
+        Method::GET,
+        "/api/v1/admin/gallery?limit=40",
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(gal["total_count"], 2);
 }
