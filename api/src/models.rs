@@ -169,6 +169,20 @@ pub struct DevicesQuery {
 pub struct Page<T> {
     pub items: Vec<T>,
     pub next_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchDeleteImagesRequest {
+    pub image_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeleteImagesResponse {
+    pub deleted_count: usize,
+    pub deleted_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

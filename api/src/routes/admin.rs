@@ -22,10 +22,11 @@ use crate::db::{DeviceRow, GalleryFilter};
 use crate::error::ApiError;
 use crate::models::{
     encode_sha256_lowercase_hex, format_ms_rfc3339, now_utc_ms, parse_rfc3339_ms,
-    validate_canonical_uuid, validate_folder, validate_peer_id, CreateInvitationRequest,
-    CreateInvitationResponse, DeviceDto, DevicesQuery, EmptyObject, GalleryItemDto, GalleryQuery,
-    OverviewResponse, Page, PendingPreviewDto, SettingsDto, DEFAULT_PAGE_LIMIT, MAX_CURSOR_BYTES,
-    MAX_FILE_BYTES_CAP, MAX_PAGE_LIMIT, MIN_MVP_RESERVE_BYTES,
+    validate_canonical_uuid, validate_folder, validate_peer_id, BatchDeleteImagesRequest,
+    CreateInvitationRequest, CreateInvitationResponse, DeleteImagesResponse, DeviceDto,
+    DevicesQuery, EmptyObject, GalleryItemDto, GalleryQuery, OverviewResponse, Page,
+    PendingPreviewDto, SettingsDto, DEFAULT_PAGE_LIMIT, MAX_CURSOR_BYTES, MAX_FILE_BYTES_CAP,
+    MAX_PAGE_LIMIT, MIN_MVP_RESERVE_BYTES,
 };
 use crate::routes::device::{compute_headroom, evaluate_acceptance};
 use crate::routes::{StrictPathUuid, StrictQuery};
@@ -199,7 +200,11 @@ pub async fn get_devices(
         None => None,
     };
 
-    Ok(Json(Page { items, next_cursor }))
+    Ok(Json(Page {
+        items,
+        next_cursor,
+        total_count: None,
+    }))
 }
 
 pub async fn put_device_revocation(
@@ -419,12 +424,101 @@ pub async fn get_gallery(
         });
     }
 
+    let total_count = Some(state.db.count_gallery(&filter).await?);
+
     let next_cursor = match next {
         Some((ms, id)) => Some(encode_gallery_cursor(ms, id, filter_sig)?),
         None => None,
     };
 
-    Ok(Json(Page { items, next_cursor }))
+    Ok(Json(Page {
+        items,
+        next_cursor,
+        total_count,
+    }))
+}
+
+async fn perform_delete_images(
+    state: &AppState,
+    image_ids: &[String],
+) -> Result<DeleteImagesResponse, ApiError> {
+    if image_ids.is_empty() {
+        return Ok(DeleteImagesResponse {
+            deleted_count: 0,
+            deleted_ids: Vec::new(),
+        });
+    }
+
+    let deleted = state.db.delete_images_by_ids(image_ids).await?;
+    let mut deleted_ids = Vec::with_capacity(deleted.len());
+
+    for (id, storage_key) in deleted {
+        let rel_key = storage_key.strip_prefix("objects/").unwrap_or(&storage_key);
+        let object_path = state.config.objects_dir.join(rel_key);
+        if let Err(err) = tokio::fs::remove_file(&object_path).await {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    image_id = %id,
+                    path = %object_path.display(),
+                    error = %err,
+                    "failed to remove original image file from disk"
+                );
+            }
+        }
+
+        let preview_path = state.config.previews_dir.join(format!("{id}.jpg"));
+        if let Ok(meta) = tokio::fs::symlink_metadata(&preview_path).await {
+            let prev_len = i64::try_from(meta.len()).unwrap_or(0);
+            if tokio::fs::remove_file(&preview_path).await.is_ok() && prev_len > 0 {
+                state.admission.adjust_preview_bytes(-prev_len);
+            }
+        }
+
+        deleted_ids.push(id);
+    }
+
+    if !deleted_ids.is_empty() {
+        state.admission.invalidate_fs_cache();
+    }
+
+    Ok(DeleteImagesResponse {
+        deleted_count: deleted_ids.len(),
+        deleted_ids,
+    })
+}
+
+pub async fn delete_image(
+    _owner: OwnerPrincipal,
+    State(state): State<Arc<AppState>>,
+    StrictPathUuid(image_id): StrictPathUuid,
+) -> Result<Json<DeleteImagesResponse>, ApiError> {
+    let resp = perform_delete_images(&state, &[image_id.hyphenated().to_string()]).await?;
+    if resp.deleted_count == 0 {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(resp))
+}
+
+pub async fn post_batch_delete_images(
+    _owner: OwnerPrincipal,
+    State(state): State<Arc<AppState>>,
+    StrictJson(body): StrictJson<BatchDeleteImagesRequest>,
+) -> Result<Json<DeleteImagesResponse>, ApiError> {
+    if body.image_ids.is_empty() || body.image_ids.len() > MAX_PAGE_LIMIT as usize {
+        return Err(ApiError::BadRequest("image_ids must contain 1 to 100 items"));
+    }
+
+    let mut validated_ids = Vec::with_capacity(body.image_ids.len());
+    for raw_id in &body.image_ids {
+        let trimmed = raw_id.trim();
+        validate_canonical_uuid(trimmed).map_err(ApiError::BadRequest)?;
+        if !validated_ids.iter().any(|existing| existing == trimmed) {
+            validated_ids.push(trimmed.to_string());
+        }
+    }
+
+    let resp = perform_delete_images(&state, &validated_ids).await?;
+    Ok(Json(resp))
 }
 
 struct PermittedFileStream {

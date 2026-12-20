@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiClient, ApiClientError } from '../api/client';
 import type { GalleryFilters, GalleryItemDto } from '../api/types';
 import { PreviewQueue } from '../hooks/usePreviewQueue';
@@ -21,8 +21,10 @@ const EMPTY_FILTERS: GalleryFilters = {
 };
 
 const MAX_CURSOR_STACK = 25;
+const PAGE_SIZE = 40;
 
 export function GalleryPage({ apiClient, enabled }: GalleryPageProps) {
+  const queryClient = useQueryClient();
   const previewQueue = useMemo(() => new PreviewQueue(2), []);
 
   const [draftDeviceId, setDraftDeviceId] = useState('');
@@ -38,6 +40,7 @@ export function GalleryPage({ apiClient, enabled }: GalleryPageProps) {
   const [downloadingImageId, setDownloadingImageId] = useState<string | null>(null);
   const downloadLockRef = useRef(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [integrityBlockedIds, setIntegrityBlockedIds] = useState<Record<string, boolean>>({});
   const downloadAbortRef = useRef<AbortController | null>(null);
 
@@ -165,6 +168,61 @@ export function GalleryPage({ apiClient, enabled }: GalleryPageProps) {
     }
   };
 
+  const invalidateAfterDelete = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['admin', 'gallery'] }),
+      queryClient.invalidateQueries({ queryKey: ['admin', 'overview'] }),
+      queryClient.invalidateQueries({ queryKey: ['admin', 'storage'] }),
+    ]);
+  };
+
+  const deleteSingleMutation = useMutation({
+    mutationFn: (imageId: string) => apiClient.deleteImage(imageId),
+    onMutate: () => setDeleteError(null),
+    onSuccess: async () => {
+      await invalidateAfterDelete();
+    },
+    onError: err => {
+      setDeleteError(err instanceof Error ? err.message : 'Failed to delete image.');
+    },
+  });
+
+  const deletePageMutation = useMutation({
+    mutationFn: (imageIds: string[]) => apiClient.deleteImagesBatch(imageIds),
+    onMutate: () => setDeleteError(null),
+    onSuccess: async () => {
+      setCursorStack(prev => (prev.length > 1 ? prev.slice(0, -1) : prev));
+      await invalidateAfterDelete();
+    },
+    onError: err => {
+      setDeleteError(err instanceof Error ? err.message : 'Failed to delete images on this page.');
+    },
+  });
+
+  const isDeleting = deleteSingleMutation.isPending || deletePageMutation.isPending;
+
+  const handleDeleteOne = (item: GalleryItemDto) => {
+    if (isDeleting) return;
+    const confirmed = window.confirm(
+      `Permanently delete "${item.filename}" from the server? This cannot be undone.`,
+    );
+    if (!confirmed) return;
+    deleteSingleMutation.mutate(item.image_id);
+  };
+
+  const handleDeletePage = () => {
+    const items = galleryQuery.data?.items ?? [];
+    if (isDeleting || items.length === 0) return;
+    const confirmed = window.confirm(
+      `Permanently delete all ${items.length} image(s) on this page from the server? This cannot be undone.`,
+    );
+    if (!confirmed) return;
+    deletePageMutation.mutate(items.map(item => item.image_id));
+  };
+
+  const totalImages = galleryQuery.data?.total_count ?? null;
+  const totalPages = totalImages !== null ? Math.max(1, Math.ceil(totalImages / PAGE_SIZE)) : null;
+
   if (!enabled) {
     return (
       <section className="rounded-xl border border-slate-200 bg-white p-6">
@@ -183,14 +241,36 @@ export function GalleryPage({ apiClient, enabled }: GalleryPageProps) {
         className="rounded-xl border border-slate-200 bg-white p-5"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-lg font-semibold text-slate-900">Gallery</h2>
-          <button
-            type="button"
-            onClick={handleRefreshFirstPage}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700"
-          >
-            Refresh page 1
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="text-lg font-semibold text-slate-900">Gallery</h2>
+            {totalImages !== null && totalPages !== null ? (
+              <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700">
+                {totalImages} {totalImages === 1 ? 'image' : 'images'} • {totalPages}{' '}
+                {totalPages === 1 ? 'page' : 'pages'}
+              </span>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {(galleryQuery.data?.items.length ?? 0) > 0 ? (
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={handleDeletePage}
+                className="rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-sm font-medium text-red-700 hover:bg-red-100 disabled:opacity-45"
+              >
+                {deletePageMutation.isPending
+                  ? 'Deleting page…'
+                  : `Delete all on this page (${galleryQuery.data?.items.length ?? 0})`}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={handleRefreshFirstPage}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700"
+            >
+              Refresh page 1
+            </button>
+          </div>
         </div>
 
         <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
@@ -295,6 +375,12 @@ export function GalleryPage({ apiClient, enabled }: GalleryPageProps) {
         </div>
       ) : null}
 
+      {deleteError ? (
+        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+          {deleteError}
+        </div>
+      ) : null}
+
       {galleryQuery.isPending ? (
         <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-600">
           Loading gallery page…
@@ -365,6 +451,14 @@ export function GalleryPage({ apiClient, enabled }: GalleryPageProps) {
                       {downloadingImageId === item.image_id ? 'Downloading…' : 'Download original'}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    disabled={isDeleting}
+                    onClick={() => handleDeleteOne(item)}
+                    className="rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-45"
+                  >
+                    Delete
+                  </button>
                 </div>
               </article>
             );
@@ -381,7 +475,11 @@ export function GalleryPage({ apiClient, enabled }: GalleryPageProps) {
         >
           Previous page
         </button>
-        <span className="text-xs text-slate-500">Page {cursorStack.length} (40/page)</span>
+        <span className="text-xs text-slate-500">
+          Page {cursorStack.length}
+          {totalPages !== null ? ` of ${totalPages}` : ''} ({PAGE_SIZE}/page)
+          {totalImages !== null ? ` · ${totalImages} total` : ''}
+        </span>
         <button
           type="button"
           disabled={!galleryQuery.data?.next_cursor}

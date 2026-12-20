@@ -786,20 +786,7 @@ impl Database {
         }
     }
 
-    pub async fn query_gallery(
-        &self,
-        filter: &GalleryFilter,
-        limit: i64,
-        cursor: Option<(i64, String)>,
-    ) -> Result<(Vec<GalleryRow>, Option<(i64, String)>), ApiError> {
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-            "SELECT di.id AS receipt_id, di.image_id, di.device_id, di.filename, di.folder,
-                    di.captured_ms, di.backed_up_ms, i.mime_type, i.width, i.height, i.size_bytes
-             FROM device_images di
-             JOIN images i ON i.id = di.image_id
-             WHERE i.integrity = 'verified'",
-        );
-
+    fn push_gallery_filters(qb: &mut QueryBuilder<Sqlite>, filter: &GalleryFilter) {
         if let Some(ref dev_id) = filter.device_id {
             qb.push(" AND di.device_id = ");
             qb.push_bind(dev_id.clone());
@@ -822,6 +809,79 @@ impl Database {
             qb.push_bind(pattern);
             qb.push(" ESCAPE '\\'");
         }
+    }
+
+    pub async fn count_gallery(&self, filter: &GalleryFilter) -> Result<i64, ApiError> {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT COUNT(*)
+             FROM device_images di
+             JOIN images i ON i.id = di.image_id
+             WHERE i.integrity = 'verified'",
+        );
+        Self::push_gallery_filters(&mut qb, filter);
+        qb.build_query_scalar::<i64>()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| ApiError::Internal)
+    }
+
+    pub async fn delete_images_by_ids(
+        &self,
+        image_ids: &[String],
+    ) -> Result<Vec<(String, String)>, ApiError> {
+        if image_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let mut deleted = Vec::with_capacity(image_ids.len());
+        for image_id in image_ids {
+            let storage_key: Option<String> = sqlx::query_scalar(
+                "SELECT storage_key FROM images WHERE id = ?",
+            )
+            .bind(image_id)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(|_| ApiError::Internal)?;
+
+            let Some(storage_key) = storage_key else {
+                continue;
+            };
+
+            sqlx::query("DELETE FROM device_images WHERE image_id = ?")
+                .bind(image_id)
+                .execute(tx.conn())
+                .await
+                .map_err(|_| ApiError::Internal)?;
+
+            let res = sqlx::query("DELETE FROM images WHERE id = ?")
+                .bind(image_id)
+                .execute(tx.conn())
+                .await
+                .map_err(|_| ApiError::Internal)?;
+
+            if res.rows_affected() > 0 {
+                deleted.push((image_id.clone(), storage_key));
+            }
+        }
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    pub async fn query_gallery(
+        &self,
+        filter: &GalleryFilter,
+        limit: i64,
+        cursor: Option<(i64, String)>,
+    ) -> Result<(Vec<GalleryRow>, Option<(i64, String)>), ApiError> {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT di.id AS receipt_id, di.image_id, di.device_id, di.filename, di.folder,
+                    di.captured_ms, di.backed_up_ms, i.mime_type, i.width, i.height, i.size_bytes
+             FROM device_images di
+             JOIN images i ON i.id = di.image_id
+             WHERE i.integrity = 'verified'",
+        );
+
+        Self::push_gallery_filters(&mut qb, filter);
         if let Some((cursor_ms, cursor_id)) = cursor {
             qb.push(" AND ((di.backed_up_ms < ");
             qb.push_bind(cursor_ms);

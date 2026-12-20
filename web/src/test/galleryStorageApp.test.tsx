@@ -494,4 +494,105 @@ describe('AppShell navigation and disconnect', () => {
     unmount();
     expect(revokedUrls.length).toBeGreaterThan(0);
   });
+
+  it('shows total image and page counts and supports image-wise and page-wise deletion', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:del-preview');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    let items = [
+      {
+        receipt_id: 'rec-1',
+        image_id: 'img-del-1',
+        device_id: 'dev-1',
+        filename: 'one.webp',
+        folder: 'DCIM/Camera',
+        captured_at: '2026-12-04T12:00:00Z',
+        backed_up_at: '2026-12-04T12:01:00Z',
+        size_bytes: 1024,
+        mime_type: 'image/webp',
+        width: 800,
+        height: 600,
+      },
+      {
+        receipt_id: 'rec-2',
+        image_id: 'img-del-2',
+        device_id: 'dev-1',
+        filename: 'two.webp',
+        folder: 'DCIM/Camera',
+        captured_at: '2026-12-04T12:02:00Z',
+        backed_up_at: '2026-12-04T12:03:00Z',
+        size_bytes: 2048,
+        mime_type: 'image/webp',
+        width: 800,
+        height: 600,
+      },
+    ];
+    let totalCount = 85;
+    const deletedSingles: string[] = [];
+    const deletedBatches: string[][] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/health')) {
+        return new Response(JSON.stringify({ state: 'ready', time: '2026-12-04T20:00:00Z' }), { status: 200 });
+      }
+      if (url.endsWith('/admin/devices?limit=100')) {
+        return new Response(JSON.stringify({ items: [], next_cursor: null }), { status: 200 });
+      }
+      if (url.includes('/admin/gallery?')) {
+        return new Response(
+          JSON.stringify({
+            items,
+            next_cursor: null,
+            total_count: totalCount,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/preview')) {
+        return new Response(new Blob(['p'], { type: 'image/jpeg' }), { status: 200 });
+      }
+      if (url.endsWith('/admin/images/img-del-1') && init?.method === 'DELETE') {
+        deletedSingles.push('img-del-1');
+        items = items.filter(i => i.image_id !== 'img-del-1');
+        totalCount -= 1;
+        return new Response(JSON.stringify({ deleted_count: 1, deleted_ids: ['img-del-1'] }), { status: 200 });
+      }
+      if (url.endsWith('/admin/images/batch-delete') && init?.method === 'POST') {
+        const parsed = JSON.parse(String(init.body ?? '{}')) as { image_ids: string[] };
+        deletedBatches.push(parsed.image_ids);
+        items = [];
+        totalCount = 0;
+        return new Response(
+          JSON.stringify({ deleted_count: parsed.image_ids.length, deleted_ids: parsed.image_ids }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = new ApiClient({ baseUrl: '', fetchImpl: fetchMock });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={['/gallery']}>
+          <AppShell apiClient={client} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('85 images • 3 pages')).toBeInTheDocument();
+    expect(screen.getByText('Page 1 of 3 (40/page) · 85 total')).toBeInTheDocument();
+
+    const deleteButtons = screen.getAllByRole('button', { name: 'Delete' });
+    await user.click(deleteButtons[0]);
+    expect(deletedSingles).toEqual(['img-del-1']);
+
+    const deletePageBtn = await screen.findByRole('button', { name: 'Delete all on this page (1)' });
+    await user.click(deletePageBtn);
+    expect(deletedBatches).toEqual([['img-del-2']]);
+  });
 });

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link, useLocation, useParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { ApiClient, ApiClientError } from '../api/client';
 import type { GalleryItemDto } from '../api/types';
 import { downloadOriginalFromApi } from '../utils/download';
@@ -21,6 +22,8 @@ const ZOOM_STEP = 0.25;
 export function PhotoViewerPage({ apiClient, enabled }: PhotoViewerPageProps) {
   const { imageId = '' } = useParams<{ imageId: string }>();
   const location = useLocation();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const item = (location.state as ViewerLocationState)?.item;
 
   const [imageUrl, setImageUrl] = useState<string | null>(null);
@@ -28,6 +31,7 @@ export function PhotoViewerPage({ apiClient, enabled }: PhotoViewerPageProps) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [downloading, setDownloading] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const blobUrlRef = useRef<string | null>(null);
 
@@ -163,11 +167,41 @@ export function PhotoViewerPage({ apiClient, enabled }: PhotoViewerPageProps) {
           </button>
           <button
             type="button"
-            disabled={downloading}
+            disabled={downloading || deleting}
             onClick={() => void handleDownload()}
             className="rounded-lg bg-slate-900 px-3.5 py-1.5 text-sm font-medium text-white disabled:opacity-45"
           >
             {downloading ? 'Downloading…' : 'Download original'}
+          </button>
+          <button
+            type="button"
+            disabled={deleting || downloading}
+            onClick={() => {
+              if (!imageId || deleting) return;
+              const confirmed = window.confirm(
+                `Permanently delete "${item?.filename ?? imageId}" from the server? This cannot be undone.`,
+              );
+              if (!confirmed) return;
+              setDeleting(true);
+              setDownloadError(null);
+              void apiClient
+                .deleteImage(imageId)
+                .then(async () => {
+                  await Promise.all([
+                    queryClient.invalidateQueries({ queryKey: ['admin', 'gallery'] }),
+                    queryClient.invalidateQueries({ queryKey: ['admin', 'overview'] }),
+                    queryClient.invalidateQueries({ queryKey: ['admin', 'storage'] }),
+                  ]);
+                  navigate('/gallery', { replace: true });
+                })
+                .catch(err => {
+                  setDownloadError(err instanceof Error ? err.message : 'Failed to delete image.');
+                  setDeleting(false);
+                });
+            }}
+            className="rounded-lg border border-red-300 bg-red-50 px-3.5 py-1.5 text-sm font-medium text-red-700 hover:bg-red-100 disabled:opacity-45"
+          >
+            {deleting ? 'Deleting…' : 'Delete'}
           </button>
         </div>
       </div>

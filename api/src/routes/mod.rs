@@ -13,7 +13,7 @@ use axum::http::request::Parts;
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::Router;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -85,6 +85,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/settings", get(admin::get_settings).put(admin::put_settings))
         .route("/storage", get(admin::get_storage))
         .route("/gallery", get(admin::get_gallery))
+        .route("/images/batch-delete", post(admin::post_batch_delete_images))
+        .route("/images/{id}", delete(admin::delete_image))
         .route("/images/{id}/preview", get(admin::get_image_preview))
         .route("/images/{id}/original", get(admin::get_image_original))
         .route("/", any(admin_fallback))

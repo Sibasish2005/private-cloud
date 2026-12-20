@@ -55,6 +55,12 @@ export type GalleryItemDto = {
 export type PageDto<T> = {
   items: T[];
   next_cursor: string | null;
+  total_count?: number | null;
+};
+
+export type DeleteImagesResponse = {
+  deleted_count: number;
+  deleted_ids: string[];
 };
 
 export type StorageDto = {

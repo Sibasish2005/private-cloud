@@ -532,6 +532,7 @@ async fn gallery_filtering_like_escaping_and_cursor_pagination() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(p1["items"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["total_count"], 4);
     let cursor = p1["next_cursor"].as_str().unwrap();
 
     // Reusing cursor with different filter fails with 400
@@ -557,6 +558,7 @@ async fn gallery_filtering_like_escaping_and_cursor_pagination() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(p2["items"].as_array().unwrap().len(), 2);
+    assert_eq!(p2["total_count"], 4);
     assert!(p2["next_cursor"].is_null());
 }
 
@@ -1116,4 +1118,131 @@ async fn exif_preservation_preview_orientation_extra_parts_paused_revoked_and_re
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(err_int["error"]["code"], "integrity_hold");
+}
+
+#[tokio::test]
+async fn owner_can_delete_images_single_and_batch_and_phone_cannot() {
+    let dir = TempDir::new().unwrap();
+    let (cert, key) = write_test_tls_certs(dir.path());
+    let cfg = make_test_config(dir.path(), &cert, &key);
+    let state = build_app_state(cfg.clone(), make_resolver()).await.unwrap();
+    let router = build_router(state.clone());
+    let p1_bearer = enroll(&router, PHONE1_IP, PHONE1_NODE, "Pixel Delete").await;
+
+    let img1 = make_jpeg(32, 32, 20);
+    let img2 = make_jpeg(34, 34, 80);
+    let img3 = make_jpeg(36, 36, 140);
+
+    let mut image_ids = Vec::new();
+    for (idx, bytes) in [&img1, &img2, &img3].into_iter().enumerate() {
+        let sk = Uuid::new_v4().hyphenated().to_string();
+        let (st, _, rec) = put_backup_helper(
+            &router,
+            PHONE1_IP,
+            &p1_bearer,
+            &sk,
+            &format!("del-{idx}.jpg"),
+            Some("DCIM/Camera"),
+            None,
+            "image/jpeg",
+            bytes,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        image_ids.push(rec["image_id"].as_str().unwrap().to_string());
+    }
+
+    let (st, _, g_all) = send_json(
+        &router,
+        OWNER_IP,
+        Method::GET,
+        "/api/v1/admin/gallery?limit=40",
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g_all["total_count"], 3);
+    assert_eq!(g_all["items"].as_array().unwrap().len(), 3);
+
+    // Phone cannot delete images
+    let (st, _, _) = send_json(
+        &router,
+        PHONE1_IP,
+        Method::DELETE,
+        &format!("/api/v1/admin/images/{}", image_ids[0]),
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = send_json(
+        &router,
+        PHONE1_IP,
+        Method::POST,
+        "/api/v1/admin/images/batch-delete",
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        Some(json!({ "image_ids": [&image_ids[1], &image_ids[2]] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Owner deletes single image
+    let img1_sha = encode_sha256_lowercase_hex(&Sha256::digest(&img1));
+    let img1_canon = cfg
+        .objects_dir
+        .join(derive_storage_key(&img1_sha).strip_prefix("objects/").unwrap());
+    assert!(img1_canon.exists());
+
+    let (st, _, del1) = send_json(
+        &router,
+        OWNER_IP,
+        Method::DELETE,
+        &format!("/api/v1/admin/images/{}", image_ids[0]),
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del1["deleted_count"], 1);
+    assert!(!img1_canon.exists());
+
+    // Deleting the same image again returns 404
+    let (st, _, _) = send_json(
+        &router,
+        OWNER_IP,
+        Method::DELETE,
+        &format!("/api/v1/admin/images/{}", image_ids[0]),
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Owner batch-deletes remaining 2 images
+    let (st, _, del_batch) = send_json(
+        &router,
+        OWNER_IP,
+        Method::POST,
+        "/api/v1/admin/images/batch-delete",
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        Some(json!({ "image_ids": [&image_ids[1], &image_ids[2]] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_batch["deleted_count"], 2);
+
+    let (st, _, g_after) = send_json(
+        &router,
+        OWNER_IP,
+        Method::GET,
+        "/api/v1/admin/gallery?limit=40",
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g_after["total_count"], 0);
+    assert_eq!(g_after["items"].as_array().unwrap().len(), 0);
 }

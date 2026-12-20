@@ -1,6 +1,7 @@
 import type {
   ApiErrorEnvelope,
   CreateInvitationResponse,
+  DeleteImagesResponse,
   DeviceDto,
   GalleryFilters,
   GalleryItemDto,
@@ -139,7 +140,7 @@ export class ApiClient {
   private async executeRaw(
     apiPath: string,
     options: {
-      method: 'GET' | 'POST' | 'PUT';
+      method: 'GET' | 'POST' | 'PUT' | 'DELETE';
       body?: unknown;
       accept?: string;
       signal?: AbortSignal;
@@ -302,6 +303,21 @@ export class ApiClient {
     if (cursor) qs.set('cursor', cursor);
     const resp = await this.executeRaw(`/admin/gallery?${qs.toString()}`, { method: 'GET', signal });
     return (await resp.json()) as PageDto<GalleryItemDto>;
+  }
+
+  async deleteImage(imageId: string): Promise<DeleteImagesResponse> {
+    const resp = await this.executeRaw(`/admin/images/${encodeURIComponent(imageId)}`, {
+      method: 'DELETE',
+    });
+    return (await resp.json()) as DeleteImagesResponse;
+  }
+
+  async deleteImagesBatch(imageIds: string[]): Promise<DeleteImagesResponse> {
+    const resp = await this.executeRaw('/admin/images/batch-delete', {
+      method: 'POST',
+      body: { image_ids: imageIds },
+    });
+    return (await resp.json()) as DeleteImagesResponse;
   }
 
   async fetchImagePreview(imageId: string, signal?: AbortSignal): Promise<PreviewFetchResult> {
