@@ -337,19 +337,26 @@ export class ApiClient {
   }
 
   async fetchContacts(
-    params: { deviceId?: string; q?: string; limit?: number },
+    params: { deviceId?: string; q?: string; cursor?: string | null; limit?: number },
     signal?: AbortSignal,
   ): Promise<PageDto<ContactDto>> {
     const qs = new URLSearchParams();
     qs.set('limit', String(params.limit ?? 200));
     if (params.deviceId) qs.set('device_id', params.deviceId);
     if (params.q) qs.set('q', params.q);
+    if (params.cursor) qs.set('cursor', params.cursor);
     const resp = await this.executeRaw(`/admin/contacts?${qs.toString()}`, { method: 'GET', signal });
     return (await resp.json()) as PageDto<ContactDto>;
   }
 
   async fetchCallLogs(
-    params: { deviceId?: string; callType?: string; q?: string; limit?: number },
+    params: {
+      deviceId?: string;
+      callType?: string;
+      q?: string;
+      cursor?: string | null;
+      limit?: number;
+    },
     signal?: AbortSignal,
   ): Promise<PageDto<CallLogDto>> {
     const qs = new URLSearchParams();
@@ -357,6 +364,7 @@ export class ApiClient {
     if (params.deviceId) qs.set('device_id', params.deviceId);
     if (params.callType) qs.set('call_type', params.callType);
     if (params.q) qs.set('q', params.q);
+    if (params.cursor) qs.set('cursor', params.cursor);
     const resp = await this.executeRaw(`/admin/call-logs?${qs.toString()}`, { method: 'GET', signal });
     return (await resp.json()) as PageDto<CallLogDto>;
   }

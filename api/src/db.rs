@@ -1029,6 +1029,7 @@ impl Database {
         &self,
         device_id: Option<&str>,
         q_lower: Option<&str>,
+        offset: i64,
         limit: i64,
     ) -> Result<(Vec<ContactRow>, i64), ApiError> {
         let mut count_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
@@ -1054,6 +1055,8 @@ impl Database {
         Self::push_contact_filters(&mut qb, device_id, q_lower);
         qb.push(" ORDER BY dc.display_name COLLATE NOCASE ASC, dc.id ASC LIMIT ");
         qb.push_bind(limit);
+        qb.push(" OFFSET ");
+        qb.push_bind(offset);
 
         let rows = qb
             .build()
@@ -1102,6 +1105,7 @@ impl Database {
         device_id: Option<&str>,
         call_type: Option<&str>,
         q_lower: Option<&str>,
+        offset: i64,
         limit: i64,
     ) -> Result<(Vec<CallLogRow>, i64), ApiError> {
         let mut count_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
@@ -1127,6 +1131,8 @@ impl Database {
         Self::push_call_log_filters(&mut qb, device_id, call_type, q_lower);
         qb.push(" ORDER BY cl.called_ms DESC, cl.id DESC LIMIT ");
         qb.push_bind(limit);
+        qb.push(" OFFSET ");
+        qb.push_bind(offset);
 
         let rows = qb
             .build()

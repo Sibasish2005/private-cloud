@@ -31,6 +31,12 @@ export function ContactsPage({ apiClient, enabled }: ContactsPageProps) {
   const [callType, setCallType] = useState('');
   const [draftQ, setDraftQ] = useState('');
   const [appliedQ, setAppliedQ] = useState('');
+  const [contactsCursorStack, setContactsCursorStack] = useState<(string | null)[]>([null]);
+  const [callsCursorStack, setCallsCursorStack] = useState<(string | null)[]>([null]);
+
+  const PAGE_SIZE = 200;
+  const currentContactsCursor = contactsCursorStack[contactsCursorStack.length - 1] ?? null;
+  const currentCallsCursor = callsCursorStack[callsCursorStack.length - 1] ?? null;
 
   const devicesQuery = useQuery({
     queryKey: ['admin', 'devices', 'filter-list'],
@@ -39,15 +45,22 @@ export function ContactsPage({ apiClient, enabled }: ContactsPageProps) {
   });
 
   const contactsQuery = useQuery({
-    queryKey: ['admin', 'contacts', deviceId, appliedQ],
-    queryFn: ({ signal }) => apiClient.fetchContacts({ deviceId, q: appliedQ, limit: 200 }, signal),
+    queryKey: ['admin', 'contacts', deviceId, appliedQ, currentContactsCursor],
+    queryFn: ({ signal }) =>
+      apiClient.fetchContacts(
+        { deviceId, q: appliedQ, cursor: currentContactsCursor, limit: PAGE_SIZE },
+        signal,
+      ),
     enabled: enabled && activeTab === 'contacts',
   });
 
   const callLogsQuery = useQuery({
-    queryKey: ['admin', 'call-logs', deviceId, callType, appliedQ],
+    queryKey: ['admin', 'call-logs', deviceId, callType, appliedQ, currentCallsCursor],
     queryFn: ({ signal }) =>
-      apiClient.fetchCallLogs({ deviceId, callType, q: appliedQ, limit: 200 }, signal),
+      apiClient.fetchCallLogs(
+        { deviceId, callType, q: appliedQ, cursor: currentCallsCursor, limit: PAGE_SIZE },
+        signal,
+      ),
     enabled: enabled && activeTab === 'calls',
   });
 
@@ -108,6 +121,8 @@ export function ContactsPage({ apiClient, enabled }: ContactsPageProps) {
           className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4"
           onSubmit={e => {
             e.preventDefault();
+            setContactsCursorStack([null]);
+            setCallsCursorStack([null]);
             setAppliedQ(draftQ.trim());
           }}
         >
@@ -118,7 +133,11 @@ export function ContactsPage({ apiClient, enabled }: ContactsPageProps) {
             <select
               id="contacts-device-filter"
               value={deviceId}
-              onChange={e => setDeviceId(e.target.value)}
+              onChange={e => {
+                setContactsCursorStack([null]);
+                setCallsCursorStack([null]);
+                setDeviceId(e.target.value);
+              }}
               className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900"
             >
               <option value="">All phones</option>
@@ -138,7 +157,10 @@ export function ContactsPage({ apiClient, enabled }: ContactsPageProps) {
               <select
                 id="calls-type-filter"
                 value={callType}
-                onChange={e => setCallType(e.target.value)}
+                onChange={e => {
+                  setCallsCursorStack([null]);
+                  setCallType(e.target.value);
+                }}
                 className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900"
               >
                 <option value="">All types</option>
@@ -176,6 +198,8 @@ export function ContactsPage({ apiClient, enabled }: ContactsPageProps) {
                 onClick={() => {
                   setDraftQ('');
                   setAppliedQ('');
+                  setContactsCursorStack([null]);
+                  setCallsCursorStack([null]);
                 }}
                 className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700"
               >
@@ -260,45 +284,83 @@ export function ContactsPage({ apiClient, enabled }: ContactsPageProps) {
                 <th className="px-4 py-3">Phone</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
-              {callLogsQuery.data.items.map(call => (
-                <tr key={call.id} className="hover:bg-slate-50">
-                  <td className="px-4 py-3">
-                    <p className="font-medium text-slate-900">
-                      {call.contact_name ?? call.phone_number}
-                    </p>
-                    {call.contact_name ? (
-                      <p className="font-mono text-xs text-slate-500">{call.phone_number}</p>
-                    ) : null}
-                  </td>
-                  <td className="px-4 py-3">
-                    <span
-                      className={`rounded-full px-2.5 py-0.5 text-xs font-semibold capitalize ${
-                        call.call_type === 'missed'
-                          ? 'bg-red-100 text-red-800'
-                          : call.call_type === 'incoming'
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : call.call_type === 'outgoing'
-                          ? 'bg-sky-100 text-sky-800'
-                          : 'bg-slate-100 text-slate-700'
-                      }`}
-                    >
-                      {call.call_type}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 text-xs text-slate-700" title={call.called_at}>
-                    {formatShortDate(call.called_at)}
-                  </td>
-                  <td className="px-4 py-3 text-xs font-medium text-slate-700">
-                    {formatDuration(call.duration_sec)}
-                  </td>
-                  <td className="px-4 py-3 text-xs text-slate-600">{call.device_name}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              <tbody className="divide-y divide-slate-100">
+                {callLogsQuery.data.items.map(call => (
+                  <tr key={call.id} className="hover:bg-slate-50">
+                    <td className="px-4 py-3">
+                      <p className="font-medium text-slate-900">
+                        {call.contact_name ?? call.phone_number}
+                      </p>
+                      {call.contact_name ? (
+                        <p className="font-mono text-xs text-slate-500">{call.phone_number}</p>
+                      ) : null}
+                    </td>
+                    <td className="px-4 py-3">
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-xs font-semibold capitalize ${
+                          call.call_type === 'missed'
+                            ? 'bg-red-100 text-red-800'
+                            : call.call_type === 'incoming'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : call.call_type === 'outgoing'
+                            ? 'bg-sky-100 text-sky-800'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {call.call_type}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 text-xs text-slate-700" title={call.called_at}>
+                      {formatShortDate(call.called_at)}
+                    </td>
+                    <td className="px-4 py-3 text-xs font-medium text-slate-700">
+                      {formatDuration(call.duration_sec)}
+                    </td>
+                    <td className="px-4 py-3 text-xs text-slate-600">{call.device_name}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
       )}
+
+      {(() => {
+        const isContacts = activeTab === 'contacts';
+        const data = isContacts ? contactsQuery.data : callLogsQuery.data;
+        const stack = isContacts ? contactsCursorStack : callsCursorStack;
+        const setStack = isContacts ? setContactsCursorStack : setCallsCursorStack;
+        const total = data?.total_count ?? null;
+        const totalPages = total !== null ? Math.max(1, Math.ceil(total / PAGE_SIZE)) : null;
+        return (
+          <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-3">
+            <button
+              type="button"
+              disabled={stack.length <= 1}
+              onClick={() => setStack(prev => (prev.length > 1 ? prev.slice(0, -1) : prev))}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 disabled:opacity-45"
+            >
+              Previous page
+            </button>
+            <span className="text-xs text-slate-500">
+              Page {stack.length}
+              {totalPages !== null ? ` of ${totalPages}` : ''} ({PAGE_SIZE}/page)
+              {total !== null ? ` · ${total} total` : ''}
+            </span>
+            <button
+              type="button"
+              disabled={!data?.next_cursor}
+              onClick={() => {
+                const next = data?.next_cursor;
+                if (!next) return;
+                setStack(prev => [...prev, next]);
+              }}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 disabled:opacity-45"
+            >
+              Next page
+            </button>
+          </div>
+        );
+      })()}
     </section>
   );
 }

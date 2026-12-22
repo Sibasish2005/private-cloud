@@ -349,6 +349,7 @@ pub struct CallLogDto {
 pub struct ContactsQuery {
     pub device_id: Option<String>,
     pub q: Option<String>,
+    pub cursor: Option<String>,
     pub limit: Option<i64>,
 }
 
@@ -358,6 +359,7 @@ pub struct CallLogsQuery {
     pub device_id: Option<String>,
     pub call_type: Option<String>,
     pub q: Option<String>,
+    pub cursor: Option<String>,
     pub limit: Option<i64>,
 }
 

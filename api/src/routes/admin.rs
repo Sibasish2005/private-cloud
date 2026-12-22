@@ -583,10 +583,18 @@ pub async fn get_contacts(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase());
     let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let offset = match query.cursor.as_deref() {
+        Some(raw) if !raw.is_empty() => raw
+            .parse::<i64>()
+            .ok()
+            .filter(|&n| n >= 0)
+            .ok_or(ApiError::BadRequest("invalid cursor"))?,
+        _ => 0,
+    };
 
     let (rows, total) = state
         .db
-        .query_contacts(device_id.as_deref(), q_lower.as_deref(), limit)
+        .query_contacts(device_id.as_deref(), q_lower.as_deref(), offset, limit)
         .await?;
 
     let mut items = Vec::with_capacity(rows.len());
@@ -606,9 +614,16 @@ pub async fn get_contacts(
         });
     }
 
+    let next_offset = offset + items.len() as i64;
+    let next_cursor = if next_offset < total && !items.is_empty() {
+        Some(next_offset.to_string())
+    } else {
+        None
+    };
+
     Ok(Json(Page {
         items,
-        next_cursor: None,
+        next_cursor,
         total_count: Some(total),
     }))
 }
@@ -641,6 +656,14 @@ pub async fn get_call_logs(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase());
     let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let offset = match query.cursor.as_deref() {
+        Some(raw) if !raw.is_empty() => raw
+            .parse::<i64>()
+            .ok()
+            .filter(|&n| n >= 0)
+            .ok_or(ApiError::BadRequest("invalid cursor"))?,
+        _ => 0,
+    };
 
     let (rows, total) = state
         .db
@@ -648,6 +671,7 @@ pub async fn get_call_logs(
             device_id.as_deref(),
             call_type.as_deref(),
             q_lower.as_deref(),
+            offset,
             limit,
         )
         .await?;
@@ -667,9 +691,16 @@ pub async fn get_call_logs(
         });
     }
 
+    let next_offset = offset + items.len() as i64;
+    let next_cursor = if next_offset < total && !items.is_empty() {
+        Some(next_offset.to_string())
+    } else {
+        None
+    };
+
     Ok(Json(Page {
         items,
-        next_cursor: None,
+        next_cursor,
         total_count: Some(total),
     }))
 }
