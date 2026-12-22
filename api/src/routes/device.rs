@@ -8,6 +8,7 @@ use std::time::Duration;
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
 use axum::Json;
+use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -521,8 +522,47 @@ fn map_receipt_row(row: ReceiptRow) -> Result<ReceiptDto, ApiError> {
 pub async fn put_contacts_sync(
     device: DevicePrincipal,
     State(state): State<Arc<AppState>>,
-    StrictJson(body): StrictJson<DeviceContactsSyncRequest>,
+    req: Request,
 ) -> Result<Json<DeviceContactsSyncResponse>, ApiError> {
+    let (parts, req_body) = req.into_parts();
+    let content_type = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media_type != "application/json" {
+        return Err(ApiError::UnsupportedMediaType);
+    }
+
+    const MAX_CONTACTS_JSON_BYTES: usize = 256 * 1024;
+    let mut stream = Box::pin(bounded_body(
+        req_body,
+        MAX_CONTACTS_JSON_BYTES,
+        BODY_IDLE_TIMEOUT,
+    ));
+    let bytes = tokio::time::timeout(BODY_IDLE_TIMEOUT, async {
+        let mut buf = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            buf.extend_from_slice(&chunk?);
+        }
+        Ok::<_, ApiError>(buf)
+    })
+    .await
+    .map_err(|_| ApiError::RequestTimeout)??;
+
+    let body: DeviceContactsSyncRequest = serde_json::from_slice(&bytes).map_err(|err| {
+        if err.is_syntax() || err.is_eof() {
+            ApiError::BadRequest("malformed JSON body")
+        } else {
+            ApiError::InvalidFields("invalid or unknown JSON fields")
+        }
+    })?;
     if body.contacts.len() > 500 || body.call_logs.len() > 500 {
         return Err(ApiError::BadRequest(
             "contacts and call_logs batches must each contain at most 500 items",
