@@ -12,13 +12,13 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::auth::{bounded_body, AppState, DevicePrincipal, StrictJson, BODY_IDLE_TIMEOUT};
-use crate::db::ReceiptRow;
+use crate::db::{ReceiptRow, ValidatedCallLog, ValidatedContact};
 use crate::error::ApiError;
 use crate::models::{
     encode_sha256_lowercase_hex, format_ms_rfc3339, now_utc_ms, parse_rfc3339_ms,
     parse_sha256_lowercase_hex, validate_bounded_text, validate_filename, validate_folder,
-    DeviceReportRequest, DeviceStatusQuery, DeviceStatusResponse, ReceiptDto, SettingsDto,
-    SourceMeta, MAX_FILE_BYTES_CAP,
+    DeviceContactsSyncRequest, DeviceContactsSyncResponse, DeviceReportRequest, DeviceStatusQuery,
+    DeviceStatusResponse, ReceiptDto, SettingsDto, SourceMeta, MAX_FILE_BYTES_CAP,
 };
 use crate::routes::{StrictPathUuid, StrictQuery};
 use crate::storage::{
@@ -516,4 +516,85 @@ fn map_receipt_row(row: ReceiptRow) -> Result<ReceiptDto, ApiError> {
         backed_up_at,
         integrity: row.integrity,
     })
+}
+
+pub async fn put_contacts_sync(
+    device: DevicePrincipal,
+    State(state): State<Arc<AppState>>,
+    StrictJson(body): StrictJson<DeviceContactsSyncRequest>,
+) -> Result<Json<DeviceContactsSyncResponse>, ApiError> {
+    if body.contacts.len() > 500 || body.call_logs.len() > 500 {
+        return Err(ApiError::BadRequest(
+            "contacts and call_logs batches must each contain at most 500 items",
+        ));
+    }
+
+    let mut contacts = Vec::with_capacity(body.contacts.len());
+    for item in body.contacts {
+        validate_bounded_text(&item.contact_key, 1, 128, "invalid contact_key")
+            .map_err(ApiError::BadRequest)?;
+        validate_bounded_text(&item.display_name, 1, 200, "invalid display_name")
+            .map_err(ApiError::BadRequest)?;
+        if item.phone_numbers.len() > 32 || item.emails.len() > 32 {
+            return Err(ApiError::BadRequest("too many phone numbers or emails"));
+        }
+        for num in &item.phone_numbers {
+            validate_bounded_text(num, 1, 64, "invalid phone_number")
+                .map_err(ApiError::BadRequest)?;
+        }
+        for email in &item.emails {
+            validate_bounded_text(email, 1, 200, "invalid email")
+                .map_err(ApiError::BadRequest)?;
+        }
+        let phone_numbers_json =
+            serde_json::to_string(&item.phone_numbers).map_err(|_| ApiError::Internal)?;
+        let emails_json = serde_json::to_string(&item.emails).map_err(|_| ApiError::Internal)?;
+        contacts.push(ValidatedContact {
+            contact_key: item.contact_key,
+            display_name: item.display_name,
+            phone_numbers_json,
+            emails_json,
+        });
+    }
+
+    let mut call_logs = Vec::with_capacity(body.call_logs.len());
+    for item in body.call_logs {
+        validate_bounded_text(&item.call_key, 1, 128, "invalid call_key")
+            .map_err(ApiError::BadRequest)?;
+        validate_bounded_text(&item.phone_number, 1, 64, "invalid phone_number")
+            .map_err(ApiError::BadRequest)?;
+        if let Some(ref name) = item.contact_name {
+            validate_bounded_text(name, 1, 200, "invalid contact_name")
+                .map_err(ApiError::BadRequest)?;
+        }
+        if !matches!(
+            item.call_type.as_str(),
+            "incoming" | "outgoing" | "missed" | "other"
+        ) {
+            return Err(ApiError::BadRequest("invalid call_type"));
+        }
+        if item.duration_sec < 0 {
+            return Err(ApiError::BadRequest("duration_sec must be non-negative"));
+        }
+        let called_ms = parse_rfc3339_ms(&item.called_at).map_err(ApiError::BadRequest)?;
+        call_logs.push(ValidatedCallLog {
+            call_key: item.call_key,
+            phone_number: item.phone_number,
+            contact_name: item.contact_name,
+            call_type: item.call_type,
+            called_ms,
+            duration_sec: item.duration_sec,
+        });
+    }
+
+    let dev_id_str = device.id.hyphenated().to_string();
+    let (contacts_synced, call_logs_synced) = state
+        .db
+        .sync_device_contacts_and_calls(&dev_id_str, &contacts, &call_logs, now_utc_ms())
+        .await?;
+
+    Ok(Json(DeviceContactsSyncResponse {
+        contacts_synced,
+        call_logs_synced,
+    }))
 }

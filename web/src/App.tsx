@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import { BrowserRouter, NavLink, Navigate, Route, Routes } from 'react-router-dom';
 import { ApiClient, ApiClientError } from './api/client';
+import { ContactsPage } from './pages/ContactsPage';
 import { DevicesPage } from './pages/DevicesPage';
 import { GalleryPage } from './pages/GalleryPage';
 import { OverviewPage } from './pages/OverviewPage';
@@ -126,6 +127,7 @@ export function AppShell({ apiClient }: { apiClient: ApiClient }) {
             { to: '/overview', label: 'Overview' },
             { to: '/devices', label: 'Devices' },
             { to: '/gallery', label: 'Gallery' },
+            { to: '/contacts', label: 'Contacts' },
             { to: '/storage', label: 'Storage' },
           ].map(tab => (
             <NavLink
@@ -167,6 +169,7 @@ export function AppShell({ apiClient }: { apiClient: ApiClient }) {
             <Route path="/devices" element={<DevicesPage apiClient={apiClient} enabled={connected} />} />
             <Route path="/gallery" element={<GalleryPage apiClient={apiClient} enabled={connected} />} />
             <Route path="/gallery/:imageId" element={<PhotoViewerPage apiClient={apiClient} enabled={connected} />} />
+            <Route path="/contacts" element={<ContactsPage apiClient={apiClient} enabled={connected} />} />
             <Route path="/storage" element={<StoragePage apiClient={apiClient} enabled={connected} />} />
             <Route path="*" element={<Navigate to="/overview" replace />} />
           </Routes>

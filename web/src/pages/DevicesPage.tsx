@@ -82,7 +82,7 @@ export function DevicesPage({ apiClient, enabled }: DevicesPageProps) {
   const reopenMutation = useMutation({
     mutationFn: (deviceId: string) => apiClient.reopenDevice(deviceId),
     onSuccess: updated => {
-      setRevokeResultMsg(`Re-opened ${updated.display_name} — device can upload again.`);
+      setRevokeResultMsg(`Access restored for ${updated.display_name}. Pending uploads can resume when the phone next checks in.`);
       void queryClient.invalidateQueries({ queryKey: ['admin', 'devices'] });
       void queryClient.invalidateQueries({ queryKey: ['admin', 'overview'] });
     },

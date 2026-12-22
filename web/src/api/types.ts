@@ -102,3 +102,26 @@ export type GalleryFilters = {
   folder: string;
   q: string;
 };
+
+export type ContactDto = {
+  id: string;
+  device_id: string;
+  device_name: string;
+  contact_key: string;
+  display_name: string;
+  phone_numbers: string[];
+  emails: string[];
+  updated_at: string;
+};
+
+export type CallLogDto = {
+  id: string;
+  device_id: string;
+  device_name: string;
+  call_key: string;
+  phone_number: string;
+  contact_name: string | null;
+  call_type: 'incoming' | 'outgoing' | 'missed' | 'other' | string;
+  called_at: string;
+  duration_sec: number;
+};

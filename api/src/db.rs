@@ -109,6 +109,49 @@ pub struct GalleryFilter {
     pub q_ascii_lower: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ValidatedContact {
+    pub contact_key: String,
+    pub display_name: String,
+    pub phone_numbers_json: String,
+    pub emails_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ValidatedCallLog {
+    pub call_key: String,
+    pub phone_number: String,
+    pub contact_name: Option<String>,
+    pub call_type: String,
+    pub called_ms: i64,
+    pub duration_sec: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContactRow {
+    pub id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub contact_key: String,
+    pub display_name: String,
+    pub phone_numbers_json: String,
+    pub emails_json: String,
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CallLogRow {
+    pub id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub call_key: String,
+    pub phone_number: String,
+    pub contact_name: Option<String>,
+    pub call_type: String,
+    pub called_ms: i64,
+    pub duration_sec: i64,
+}
+
 pub struct ImmediateTx {
     conn: Option<PoolConnection<Sqlite>>,
 }
@@ -907,6 +950,228 @@ impl Database {
         }
         tx.commit().await?;
         Ok(deleted)
+    }
+
+    pub async fn sync_device_contacts_and_calls(
+        &self,
+        device_id: &str,
+        contacts: &[ValidatedContact],
+        call_logs: &[ValidatedCallLog],
+        now_ms: i64,
+    ) -> Result<(usize, usize), ApiError> {
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let auth_status: Option<String> =
+            sqlx::query_scalar("SELECT auth_status FROM devices WHERE id = ?1")
+                .bind(device_id)
+                .fetch_optional(tx.conn())
+                .await
+                .map_err(|_| ApiError::Internal)?;
+        if auth_status.as_deref() != Some("active") {
+            tx.rollback().await;
+            return Err(ApiError::Revoked);
+        }
+
+        for contact in contacts {
+            let row_id = Uuid::new_v4().hyphenated().to_string();
+            sqlx::query(
+                "INSERT INTO device_contacts
+                    (id, device_id, contact_key, display_name, phone_numbers_json, emails_json, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(device_id, contact_key) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    phone_numbers_json = excluded.phone_numbers_json,
+                    emails_json = excluded.emails_json,
+                    updated_ms = excluded.updated_ms",
+            )
+            .bind(&row_id)
+            .bind(device_id)
+            .bind(&contact.contact_key)
+            .bind(&contact.display_name)
+            .bind(&contact.phone_numbers_json)
+            .bind(&contact.emails_json)
+            .bind(now_ms)
+            .execute(tx.conn())
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+
+        for call in call_logs {
+            let row_id = Uuid::new_v4().hyphenated().to_string();
+            sqlx::query(
+                "INSERT INTO device_call_logs
+                    (id, device_id, call_key, phone_number, contact_name, call_type, called_ms, duration_sec)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(device_id, call_key) DO UPDATE SET
+                    phone_number = excluded.phone_number,
+                    contact_name = excluded.contact_name,
+                    call_type = excluded.call_type,
+                    called_ms = excluded.called_ms,
+                    duration_sec = excluded.duration_sec",
+            )
+            .bind(&row_id)
+            .bind(device_id)
+            .bind(&call.call_key)
+            .bind(&call.phone_number)
+            .bind(&call.contact_name)
+            .bind(&call.call_type)
+            .bind(call.called_ms)
+            .bind(call.duration_sec)
+            .execute(tx.conn())
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+
+        tx.commit().await?;
+        Ok((contacts.len(), call_logs.len()))
+    }
+
+    pub async fn query_contacts(
+        &self,
+        device_id: Option<&str>,
+        q_lower: Option<&str>,
+        limit: i64,
+    ) -> Result<(Vec<ContactRow>, i64), ApiError> {
+        let mut count_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT COUNT(*)
+             FROM device_contacts dc
+             JOIN devices d ON d.id = dc.device_id
+             WHERE d.auth_status != 'removed'",
+        );
+        Self::push_contact_filters(&mut count_qb, device_id, q_lower);
+        let total: i64 = count_qb
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT dc.id, dc.device_id, d.display_name AS device_name, dc.contact_key,
+                    dc.display_name, dc.phone_numbers_json, dc.emails_json, dc.updated_ms
+             FROM device_contacts dc
+             JOIN devices d ON d.id = dc.device_id
+             WHERE d.auth_status != 'removed'",
+        );
+        Self::push_contact_filters(&mut qb, device_id, q_lower);
+        qb.push(" ORDER BY dc.display_name COLLATE NOCASE ASC, dc.id ASC LIMIT ");
+        qb.push_bind(limit);
+
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        let items = rows
+            .into_iter()
+            .map(|r| ContactRow {
+                id: r.get("id"),
+                device_id: r.get("device_id"),
+                device_name: r.get("device_name"),
+                contact_key: r.get("contact_key"),
+                display_name: r.get("display_name"),
+                phone_numbers_json: r.get("phone_numbers_json"),
+                emails_json: r.get("emails_json"),
+                updated_ms: r.get("updated_ms"),
+            })
+            .collect();
+        Ok((items, total))
+    }
+
+    fn push_contact_filters(
+        qb: &mut QueryBuilder<Sqlite>,
+        device_id: Option<&str>,
+        q_lower: Option<&str>,
+    ) {
+        if let Some(dev_id) = device_id {
+            qb.push(" AND dc.device_id = ");
+            qb.push_bind(dev_id.to_string());
+        }
+        if let Some(q) = q_lower {
+            let pattern = format!("%{}%", escape_sql_like(q));
+            qb.push(" AND (LOWER(dc.display_name) LIKE ");
+            qb.push_bind(pattern.clone());
+            qb.push(" ESCAPE '\\' OR LOWER(dc.phone_numbers_json) LIKE ");
+            qb.push_bind(pattern.clone());
+            qb.push(" ESCAPE '\\' OR LOWER(dc.emails_json) LIKE ");
+            qb.push_bind(pattern);
+            qb.push(" ESCAPE '\\')");
+        }
+    }
+
+    pub async fn query_call_logs(
+        &self,
+        device_id: Option<&str>,
+        call_type: Option<&str>,
+        q_lower: Option<&str>,
+        limit: i64,
+    ) -> Result<(Vec<CallLogRow>, i64), ApiError> {
+        let mut count_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT COUNT(*)
+             FROM device_call_logs cl
+             JOIN devices d ON d.id = cl.device_id
+             WHERE d.auth_status != 'removed'",
+        );
+        Self::push_call_log_filters(&mut count_qb, device_id, call_type, q_lower);
+        let total: i64 = count_qb
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT cl.id, cl.device_id, d.display_name AS device_name, cl.call_key,
+                    cl.phone_number, cl.contact_name, cl.call_type, cl.called_ms, cl.duration_sec
+             FROM device_call_logs cl
+             JOIN devices d ON d.id = cl.device_id
+             WHERE d.auth_status != 'removed'",
+        );
+        Self::push_call_log_filters(&mut qb, device_id, call_type, q_lower);
+        qb.push(" ORDER BY cl.called_ms DESC, cl.id DESC LIMIT ");
+        qb.push_bind(limit);
+
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        let items = rows
+            .into_iter()
+            .map(|r| CallLogRow {
+                id: r.get("id"),
+                device_id: r.get("device_id"),
+                device_name: r.get("device_name"),
+                call_key: r.get("call_key"),
+                phone_number: r.get("phone_number"),
+                contact_name: r.get("contact_name"),
+                call_type: r.get("call_type"),
+                called_ms: r.get("called_ms"),
+                duration_sec: r.get("duration_sec"),
+            })
+            .collect();
+        Ok((items, total))
+    }
+
+    fn push_call_log_filters(
+        qb: &mut QueryBuilder<Sqlite>,
+        device_id: Option<&str>,
+        call_type: Option<&str>,
+        q_lower: Option<&str>,
+    ) {
+        if let Some(dev_id) = device_id {
+            qb.push(" AND cl.device_id = ");
+            qb.push_bind(dev_id.to_string());
+        }
+        if let Some(ct) = call_type {
+            qb.push(" AND cl.call_type = ");
+            qb.push_bind(ct.to_string());
+        }
+        if let Some(q) = q_lower {
+            let pattern = format!("%{}%", escape_sql_like(q));
+            qb.push(" AND (LOWER(COALESCE(cl.contact_name, '')) LIKE ");
+            qb.push_bind(pattern.clone());
+            qb.push(" ESCAPE '\\' OR LOWER(cl.phone_number) LIKE ");
+            qb.push_bind(pattern);
+            qb.push(" ESCAPE '\\')");
+        }
     }
 
     pub async fn query_gallery(

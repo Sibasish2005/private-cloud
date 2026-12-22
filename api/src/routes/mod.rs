@@ -66,6 +66,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let device_routes = Router::new()
         .route("/status", get(device::get_status))
         .route("/report", put(device::put_report))
+        .route("/contacts", put(device::put_contacts_sync))
         .route(
             "/backups/{source_key}",
             put(device::put_backup).get(device::get_backup_receipt),
@@ -87,6 +88,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/settings", get(admin::get_settings).put(admin::put_settings))
         .route("/storage", get(admin::get_storage))
         .route("/gallery", get(admin::get_gallery))
+        .route("/contacts", get(admin::get_contacts))
+        .route("/call-logs", get(admin::get_call_logs))
         .route("/images/batch-delete", post(admin::post_batch_delete_images))
         .route("/images/{id}", delete(admin::delete_image))
         .route("/images/{id}/preview", get(admin::get_image_preview))

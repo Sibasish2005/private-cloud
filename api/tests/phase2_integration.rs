@@ -1512,3 +1512,104 @@ async fn owner_can_revoke_reopen_and_remove_device() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(gal["total_count"], 2);
 }
+
+#[tokio::test]
+async fn device_syncs_contacts_and_call_logs_to_owner_only_admin_routes() {
+    let dir = TempDir::new().unwrap();
+    let (cert, key) = write_test_tls_certs(dir.path());
+    let cfg = make_test_config(dir.path(), &cert, &key);
+    let state = build_app_state(cfg, make_resolver()).await.unwrap();
+    let router = build_router(state);
+    let p1_bearer = enroll(&router, PHONE1_IP, PHONE1_NODE, "Pixel Contacts").await;
+
+    let (st, _, sync_resp) = send_json(
+        &router,
+        PHONE1_IP,
+        Method::PUT,
+        "/api/v1/device/contacts",
+        vec![("Authorization", &p1_bearer)],
+        Some(json!({
+            "contacts": [
+                {
+                    "contact_key": "c-1",
+                    "display_name": "Alice Smith",
+                    "phone_numbers": ["+15550100"],
+                    "emails": ["alice@example.com"]
+                }
+            ],
+            "call_logs": [
+                {
+                    "call_key": "call-1",
+                    "phone_number": "+15550100",
+                    "contact_name": "Alice Smith",
+                    "call_type": "incoming",
+                    "called_at": "2026-12-20T10:00:00Z",
+                    "duration_sec": 42
+                },
+                {
+                    "call_key": "call-2",
+                    "phone_number": "+15550199",
+                    "contact_name": null,
+                    "call_type": "missed",
+                    "called_at": "2026-12-20T11:00:00Z",
+                    "duration_sec": 0
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sync_resp["contacts_synced"], 1);
+    assert_eq!(sync_resp["call_logs_synced"], 2);
+
+    // Phone cannot read admin contacts or call logs
+    let (st, _, _) = send_json(
+        &router,
+        PHONE1_IP,
+        Method::GET,
+        "/api/v1/admin/contacts",
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = send_json(
+        &router,
+        PHONE1_IP,
+        Method::GET,
+        "/api/v1/admin/call-logs",
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Owner reads contacts and call logs
+    let (st, _, contacts) = send_json(
+        &router,
+        OWNER_IP,
+        Method::GET,
+        "/api/v1/admin/contacts?q=alice",
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(contacts["total_count"], 1);
+    assert_eq!(contacts["items"][0]["display_name"], "Alice Smith");
+    assert_eq!(contacts["items"][0]["device_name"], "Pixel Contacts");
+
+    let (st, _, calls) = send_json(
+        &router,
+        OWNER_IP,
+        Method::GET,
+        "/api/v1/admin/call-logs?call_type=missed",
+        vec![("X-Private-Photos-Client", "admin-v1")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(calls["total_count"], 1);
+    assert_eq!(calls["items"][0]["phone_number"], "+15550199");
+}

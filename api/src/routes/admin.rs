@@ -23,10 +23,11 @@ use crate::error::ApiError;
 use crate::models::{
     encode_sha256_lowercase_hex, format_ms_rfc3339, now_utc_ms, parse_rfc3339_ms,
     validate_canonical_uuid, validate_folder, validate_peer_id, BatchDeleteImagesRequest,
-    CreateInvitationRequest, CreateInvitationResponse, DeleteImagesResponse, DeviceDto,
-    DevicesQuery, EmptyObject, GalleryItemDto, GalleryQuery, OverviewResponse, Page,
-    PendingPreviewDto, SettingsDto, DEFAULT_PAGE_LIMIT, MAX_CURSOR_BYTES, MAX_FILE_BYTES_CAP,
-    MAX_PAGE_LIMIT, MIN_MVP_RESERVE_BYTES,
+    CallLogDto, CallLogsQuery, ContactDto, ContactsQuery, CreateInvitationRequest,
+    CreateInvitationResponse, DeleteImagesResponse, DeviceDto, DevicesQuery, EmptyObject,
+    GalleryItemDto, GalleryQuery, OverviewResponse, Page, PendingPreviewDto, SettingsDto,
+    DEFAULT_PAGE_LIMIT, MAX_CURSOR_BYTES, MAX_FILE_BYTES_CAP, MAX_PAGE_LIMIT,
+    MIN_MVP_RESERVE_BYTES,
 };
 use crate::routes::device::{compute_headroom, evaluate_acceptance};
 use crate::routes::{StrictPathUuid, StrictQuery};
@@ -561,6 +562,116 @@ pub async fn post_batch_delete_images(
 
     let resp = perform_delete_images(&state, &validated_ids).await?;
     Ok(Json(resp))
+}
+
+pub async fn get_contacts(
+    _owner: OwnerPrincipal,
+    State(state): State<Arc<AppState>>,
+    StrictQuery(query): StrictQuery<ContactsQuery>,
+) -> Result<Json<Page<ContactDto>>, ApiError> {
+    let device_id = match query.device_id.as_deref() {
+        Some(raw) if !raw.is_empty() => {
+            let uuid = validate_canonical_uuid(raw).map_err(ApiError::BadRequest)?;
+            Some(uuid.hyphenated().to_string())
+        }
+        _ => None,
+    };
+    let q_lower = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+
+    let (rows, total) = state
+        .db
+        .query_contacts(device_id.as_deref(), q_lower.as_deref(), limit)
+        .await?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let phone_numbers: Vec<String> =
+            serde_json::from_str(&row.phone_numbers_json).unwrap_or_default();
+        let emails: Vec<String> = serde_json::from_str(&row.emails_json).unwrap_or_default();
+        items.push(ContactDto {
+            id: row.id,
+            device_id: row.device_id,
+            device_name: row.device_name,
+            contact_key: row.contact_key,
+            display_name: row.display_name,
+            phone_numbers,
+            emails,
+            updated_at: format_ms_rfc3339(row.updated_ms).map_err(|_| ApiError::Internal)?,
+        });
+    }
+
+    Ok(Json(Page {
+        items,
+        next_cursor: None,
+        total_count: Some(total),
+    }))
+}
+
+pub async fn get_call_logs(
+    _owner: OwnerPrincipal,
+    State(state): State<Arc<AppState>>,
+    StrictQuery(query): StrictQuery<CallLogsQuery>,
+) -> Result<Json<Page<CallLogDto>>, ApiError> {
+    let device_id = match query.device_id.as_deref() {
+        Some(raw) if !raw.is_empty() => {
+            let uuid = validate_canonical_uuid(raw).map_err(ApiError::BadRequest)?;
+            Some(uuid.hyphenated().to_string())
+        }
+        _ => None,
+    };
+    let call_type = match query.call_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ct) => {
+            if !matches!(ct, "incoming" | "outgoing" | "missed" | "other") {
+                return Err(ApiError::BadRequest("invalid call_type"));
+            }
+            Some(ct.to_string())
+        }
+        None => None,
+    };
+    let q_lower = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+
+    let (rows, total) = state
+        .db
+        .query_call_logs(
+            device_id.as_deref(),
+            call_type.as_deref(),
+            q_lower.as_deref(),
+            limit,
+        )
+        .await?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        items.push(CallLogDto {
+            id: row.id,
+            device_id: row.device_id,
+            device_name: row.device_name,
+            call_key: row.call_key,
+            phone_number: row.phone_number,
+            contact_name: row.contact_name,
+            call_type: row.call_type,
+            called_at: format_ms_rfc3339(row.called_ms).map_err(|_| ApiError::Internal)?,
+            duration_sec: row.duration_sec,
+        });
+    }
+
+    Ok(Json(Page {
+        items,
+        next_cursor: None,
+        total_count: Some(total),
+    }))
 }
 
 struct PermittedFileStream {

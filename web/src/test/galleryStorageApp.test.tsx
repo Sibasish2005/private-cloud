@@ -595,4 +595,86 @@ describe('AppShell navigation and disconnect', () => {
     await user.click(deletePageBtn);
     expect(deletedBatches).toEqual([['img-del-2']]);
   });
+
+  it('renders synced contacts and call logs in Contacts section', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/health')) {
+        return new Response(JSON.stringify({ state: 'ready', time: '2026-12-04T20:00:00Z' }), { status: 200 });
+      }
+      if (url.includes('/admin/devices')) {
+        return new Response(
+          JSON.stringify({
+            items: [{ id: 'dev-1', display_name: 'Pixel 9' }],
+            next_cursor: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/admin/contacts')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'c-row-1',
+                device_id: 'dev-1',
+                device_name: 'Pixel 9',
+                contact_key: 'contact:1',
+                display_name: 'Alice Smith',
+                phone_numbers: ['+15550100'],
+                emails: ['alice@example.com'],
+                updated_at: '2026-12-20T12:00:00Z',
+              },
+            ],
+            next_cursor: null,
+            total_count: 1,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/admin/call-logs')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'cl-row-1',
+                device_id: 'dev-1',
+                device_name: 'Pixel 9',
+                call_key: 'call:1',
+                phone_number: '+15550199',
+                contact_name: 'Bob Jones',
+                call_type: 'missed',
+                called_at: '2026-12-20T12:05:00Z',
+                duration_sec: 0,
+              },
+            ],
+            next_cursor: null,
+            total_count: 1,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = new ApiClient({ baseUrl: '', fetchImpl: fetchMock });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={['/contacts']}>
+          <AppShell apiClient={client} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Alice Smith')).toBeInTheDocument();
+    expect(screen.getByText('+15550100')).toBeInTheDocument();
+    expect(screen.getByText('alice@example.com')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Call Logs/i }));
+    expect(await screen.findByText('Bob Jones')).toBeInTheDocument();
+    expect(screen.getByText('missed')).toBeInTheDocument();
+  });
 });

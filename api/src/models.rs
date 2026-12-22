@@ -282,6 +282,85 @@ pub struct PendingPreviewDto {
     pub state: &'static str,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncContactItem {
+    pub contact_key: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub phone_numbers: Vec<String>,
+    #[serde(default)]
+    pub emails: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncCallLogItem {
+    pub call_key: String,
+    pub phone_number: String,
+    pub contact_name: Option<String>,
+    pub call_type: String,
+    pub called_at: String,
+    pub duration_sec: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceContactsSyncRequest {
+    #[serde(default)]
+    pub contacts: Vec<SyncContactItem>,
+    #[serde(default)]
+    pub call_logs: Vec<SyncCallLogItem>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeviceContactsSyncResponse {
+    pub contacts_synced: usize,
+    pub call_logs_synced: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContactDto {
+    pub id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub contact_key: String,
+    pub display_name: String,
+    pub phone_numbers: Vec<String>,
+    pub emails: Vec<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CallLogDto {
+    pub id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub call_key: String,
+    pub phone_number: String,
+    pub contact_name: Option<String>,
+    pub call_type: String,
+    pub called_at: String,
+    pub duration_sec: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactsQuery {
+    pub device_id: Option<String>,
+    pub q: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallLogsQuery {
+    pub device_id: Option<String>,
+    pub call_type: Option<String>,
+    pub q: Option<String>,
+    pub limit: Option<i64>,
+}
+
 pub fn validate_canonical_uuid(raw: &str) -> Result<Uuid, &'static str> {
     let parsed = Uuid::parse_str(raw).map_err(|_| "invalid UUID")?;
     if parsed.hyphenated().to_string() != raw {

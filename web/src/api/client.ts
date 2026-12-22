@@ -1,5 +1,7 @@
 import type {
   ApiErrorEnvelope,
+  CallLogDto,
+  ContactDto,
   CreateInvitationResponse,
   DeleteImagesResponse,
   DeviceDto,
@@ -332,6 +334,31 @@ export class ApiClient {
       body: { image_ids: imageIds },
     });
     return (await resp.json()) as DeleteImagesResponse;
+  }
+
+  async fetchContacts(
+    params: { deviceId?: string; q?: string; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<PageDto<ContactDto>> {
+    const qs = new URLSearchParams();
+    qs.set('limit', String(params.limit ?? 200));
+    if (params.deviceId) qs.set('device_id', params.deviceId);
+    if (params.q) qs.set('q', params.q);
+    const resp = await this.executeRaw(`/admin/contacts?${qs.toString()}`, { method: 'GET', signal });
+    return (await resp.json()) as PageDto<ContactDto>;
+  }
+
+  async fetchCallLogs(
+    params: { deviceId?: string; callType?: string; q?: string; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<PageDto<CallLogDto>> {
+    const qs = new URLSearchParams();
+    qs.set('limit', String(params.limit ?? 200));
+    if (params.deviceId) qs.set('device_id', params.deviceId);
+    if (params.callType) qs.set('call_type', params.callType);
+    if (params.q) qs.set('q', params.q);
+    const resp = await this.executeRaw(`/admin/call-logs?${qs.toString()}`, { method: 'GET', signal });
+    return (await resp.json()) as PageDto<CallLogDto>;
   }
 
   async fetchImagePreview(imageId: string, signal?: AbortSignal): Promise<PreviewFetchResult> {
