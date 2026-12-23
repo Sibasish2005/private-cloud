@@ -3,6 +3,7 @@ import type {
   CallLogDto,
   ContactDto,
   CreateInvitationResponse,
+  DeleteContactsResponse,
   DeleteImagesResponse,
   DeviceDto,
   GalleryFilters,
@@ -334,6 +335,21 @@ export class ApiClient {
       body: { image_ids: imageIds },
     });
     return (await resp.json()) as DeleteImagesResponse;
+  }
+
+  async deleteContact(contactId: string): Promise<DeleteContactsResponse> {
+    const resp = await this.executeRaw(`/admin/contacts/${encodeURIComponent(contactId)}`, {
+      method: 'DELETE',
+    });
+    return (await resp.json()) as DeleteContactsResponse;
+  }
+
+  async deleteContactsBatch(contactIds: string[]): Promise<DeleteContactsResponse> {
+    const resp = await this.executeRaw('/admin/contacts/batch-delete', {
+      method: 'POST',
+      body: { contact_ids: contactIds },
+    });
+    return (await resp.json()) as DeleteContactsResponse;
   }
 
   async fetchContacts(

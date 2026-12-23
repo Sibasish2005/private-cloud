@@ -187,6 +187,18 @@ pub struct DeleteImagesResponse {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct BatchDeleteContactsRequest {
+    pub contact_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeleteContactsResponse {
+    pub deleted_count: usize,
+    pub deleted_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EmptyObject {}
 
 #[derive(Debug, Serialize)]

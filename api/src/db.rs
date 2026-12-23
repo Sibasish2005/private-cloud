@@ -952,6 +952,29 @@ impl Database {
         Ok(deleted)
     }
 
+    pub async fn delete_contacts_by_ids(
+        &self,
+        contact_ids: &[String],
+    ) -> Result<Vec<String>, ApiError> {
+        if contact_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let mut deleted = Vec::with_capacity(contact_ids.len());
+        for contact_id in contact_ids {
+            let res = sqlx::query("DELETE FROM device_contacts WHERE id = ?")
+                .bind(contact_id)
+                .execute(tx.conn())
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            if res.rows_affected() > 0 {
+                deleted.push(contact_id.clone());
+            }
+        }
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
     pub async fn sync_device_contacts_and_calls(
         &self,
         device_id: &str,

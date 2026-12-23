@@ -22,9 +22,10 @@ use crate::db::{DeviceRow, GalleryFilter};
 use crate::error::ApiError;
 use crate::models::{
     encode_sha256_lowercase_hex, format_ms_rfc3339, now_utc_ms, parse_rfc3339_ms,
-    validate_canonical_uuid, validate_folder, validate_peer_id, BatchDeleteImagesRequest,
-    CallLogDto, CallLogsQuery, ContactDto, ContactsQuery, CreateInvitationRequest,
-    CreateInvitationResponse, DeleteImagesResponse, DeviceDto, DevicesQuery, EmptyObject,
+    validate_canonical_uuid, validate_folder, validate_peer_id, BatchDeleteContactsRequest,
+    BatchDeleteImagesRequest, CallLogDto, CallLogsQuery, ContactDto, ContactsQuery,
+    CreateInvitationRequest, CreateInvitationResponse, DeleteContactsResponse,
+    DeleteImagesResponse, DeviceDto, DevicesQuery, EmptyObject,
     GalleryItemDto, GalleryQuery, OverviewResponse, Page, PendingPreviewDto, SettingsDto,
     DEFAULT_PAGE_LIMIT, MAX_CURSOR_BYTES, MAX_FILE_BYTES_CAP, MAX_PAGE_LIMIT,
     MIN_MVP_RESERVE_BYTES,
@@ -562,6 +563,51 @@ pub async fn post_batch_delete_images(
 
     let resp = perform_delete_images(&state, &validated_ids).await?;
     Ok(Json(resp))
+}
+
+pub async fn delete_contact(
+    _owner: OwnerPrincipal,
+    State(state): State<Arc<AppState>>,
+    StrictPathUuid(contact_id): StrictPathUuid,
+) -> Result<Json<DeleteContactsResponse>, ApiError> {
+    let deleted_ids = state
+        .db
+        .delete_contacts_by_ids(&[contact_id.hyphenated().to_string()])
+        .await?;
+    if deleted_ids.is_empty() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(DeleteContactsResponse {
+        deleted_count: deleted_ids.len(),
+        deleted_ids,
+    }))
+}
+
+pub async fn post_batch_delete_contacts(
+    _owner: OwnerPrincipal,
+    State(state): State<Arc<AppState>>,
+    StrictJson(body): StrictJson<BatchDeleteContactsRequest>,
+) -> Result<Json<DeleteContactsResponse>, ApiError> {
+    if body.contact_ids.is_empty() || body.contact_ids.len() > 500 {
+        return Err(ApiError::BadRequest(
+            "contact_ids must contain 1 to 500 items",
+        ));
+    }
+
+    let mut validated_ids = Vec::with_capacity(body.contact_ids.len());
+    for raw_id in &body.contact_ids {
+        let trimmed = raw_id.trim();
+        validate_canonical_uuid(trimmed).map_err(ApiError::BadRequest)?;
+        if !validated_ids.iter().any(|existing| existing == trimmed) {
+            validated_ids.push(trimmed.to_string());
+        }
+    }
+
+    let deleted_ids = state.db.delete_contacts_by_ids(&validated_ids).await?;
+    Ok(Json(DeleteContactsResponse {
+        deleted_count: deleted_ids.len(),
+        deleted_ids,
+    }))
 }
 
 pub async fn get_contacts(

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiClient } from '../api/client';
 
 type ContactsPageProps = {
@@ -33,6 +33,9 @@ export function ContactsPage({ apiClient, enabled }: ContactsPageProps) {
   const [appliedQ, setAppliedQ] = useState('');
   const [contactsCursorStack, setContactsCursorStack] = useState<(string | null)[]>([null]);
   const [callsCursorStack, setCallsCursorStack] = useState<(string | null)[]>([null]);
+  const [selectedContactIds, setSelectedContactIds] = useState<string[]>([]);
+  const [deleteBanner, setDeleteBanner] = useState<string | null>(null);
+  const queryClient = useQueryClient();
 
   const PAGE_SIZE = 200;
   const currentContactsCursor = contactsCursorStack[contactsCursorStack.length - 1] ?? null;
@@ -63,6 +66,32 @@ export function ContactsPage({ apiClient, enabled }: ContactsPageProps) {
       ),
     enabled: enabled && activeTab === 'calls',
   });
+
+  const deleteContactMutation = useMutation({
+    mutationFn: (contactId: string) => apiClient.deleteContact(contactId),
+    onSuccess: res => {
+      setSelectedContactIds(prev => prev.filter(id => !res.deleted_ids.includes(id)));
+      setDeleteBanner(`Deleted ${res.deleted_count} contact.`);
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'contacts'] });
+    },
+    onError: err => {
+      setDeleteBanner(`Delete failed: ${(err as Error).message}`);
+    },
+  });
+
+  const batchDeleteContactsMutation = useMutation({
+    mutationFn: (contactIds: string[]) => apiClient.deleteContactsBatch(contactIds),
+    onSuccess: res => {
+      setSelectedContactIds(prev => prev.filter(id => !res.deleted_ids.includes(id)));
+      setDeleteBanner(`Deleted ${res.deleted_count} contacts.`);
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'contacts'] });
+    },
+    onError: err => {
+      setDeleteBanner(`Batch delete failed: ${(err as Error).message}`);
+    },
+  });
+
+  const isDeleting = deleteContactMutation.isPending || batchDeleteContactsMutation.isPending;
 
   if (!enabled) {
     return (
@@ -224,41 +253,126 @@ export function ContactsPage({ apiClient, enabled }: ContactsPageProps) {
             No contacts synced yet.
           </div>
         ) : (
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {contactsQuery.data.items.map(contact => (
-              <article
-                key={contact.id}
-                className="rounded-xl border border-slate-200 bg-white p-4"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-slate-900">{contact.display_name}</h3>
-                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
-                    {contact.device_name}
-                  </span>
-                </div>
-                {contact.phone_numbers.length > 0 ? (
-                  <div className="mt-2 space-y-0.5 text-xs text-slate-700">
-                    {contact.phone_numbers.map((num, idx) => (
-                      <p key={`${contact.id}-p-${idx}`} className="font-mono">
-                        {num}
-                      </p>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="mt-2 text-xs text-slate-400">No phone number</p>
-                )}
-                {contact.emails.length > 0 ? (
-                  <div className="mt-2 space-y-0.5 text-xs text-slate-600">
-                    {contact.emails.map((email, idx) => (
-                      <p key={`${contact.id}-e-${idx}`} className="truncate" title={email}>
-                        {email}
-                      </p>
-                    ))}
-                  </div>
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isDeleting || selectedContactIds.length === 0}
+                  onClick={() => {
+                    if (
+                      window.confirm(
+                        `Delete ${selectedContactIds.length} selected contact(s) permanently?`,
+                      )
+                    ) {
+                      batchDeleteContactsMutation.mutate(selectedContactIds);
+                    }
+                  }}
+                  className="rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 disabled:opacity-45"
+                >
+                  Delete selected ({selectedContactIds.length})
+                </button>
+                <button
+                  type="button"
+                  disabled={isDeleting || contactsQuery.data.items.length === 0}
+                  onClick={() => {
+                    const pageIds = contactsQuery.data.items.map(c => c.id);
+                    if (
+                      window.confirm(
+                        `Delete all ${pageIds.length} contacts on this page permanently?`,
+                      )
+                    ) {
+                      batchDeleteContactsMutation.mutate(pageIds);
+                    }
+                  }}
+                  className="rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-red-700 disabled:opacity-45"
+                >
+                  Delete page ({contactsQuery.data.items.length})
+                </button>
+                {selectedContactIds.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedContactIds([])}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600"
+                  >
+                    Clear selection
+                  </button>
                 ) : null}
-              </article>
-            ))}
-          </div>
+              </div>
+              {deleteBanner ? (
+                <span className="text-xs font-medium text-slate-700">{deleteBanner}</span>
+              ) : null}
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {contactsQuery.data.items.map(contact => {
+                const checked = selectedContactIds.includes(contact.id);
+                return (
+                  <article
+                    key={contact.id}
+                    className={`rounded-xl border bg-white p-4 ${
+                      checked ? 'border-red-300 ring-1 ring-red-200' : 'border-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <label className="flex items-start gap-2">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setSelectedContactIds(prev =>
+                              checked ? prev.filter(id => id !== contact.id) : [...prev, contact.id],
+                            )
+                          }
+                          className="mt-0.5 h-4 w-4 rounded border-slate-300"
+                        />
+                        <h3 className="text-sm font-semibold text-slate-900">
+                          {contact.display_name}
+                        </h3>
+                      </label>
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                        {contact.device_name}
+                      </span>
+                    </div>
+                    {contact.phone_numbers.length > 0 ? (
+                      <div className="mt-2 space-y-0.5 text-xs text-slate-700">
+                        {contact.phone_numbers.map((num, idx) => (
+                          <p key={`${contact.id}-p-${idx}`} className="font-mono">
+                            {num}
+                          </p>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="mt-2 text-xs text-slate-400">No phone number</p>
+                    )}
+                    {contact.emails.length > 0 ? (
+                      <div className="mt-2 space-y-0.5 text-xs text-slate-600">
+                        {contact.emails.map((email, idx) => (
+                          <p key={`${contact.id}-e-${idx}`} className="truncate" title={email}>
+                            {email}
+                          </p>
+                        ))}
+                      </div>
+                    ) : null}
+                    <div className="mt-3 flex justify-end border-t border-slate-100 pt-2">
+                      <button
+                        type="button"
+                        disabled={isDeleting}
+                        onClick={() => {
+                          if (window.confirm(`Delete contact "${contact.display_name}"?`)) {
+                            deleteContactMutation.mutate(contact.id);
+                          }
+                        }}
+                        className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-45"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </>
         )
       ) : callLogsQuery.isPending ? (
         <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-600">

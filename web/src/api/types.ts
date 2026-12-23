@@ -63,6 +63,11 @@ export type DeleteImagesResponse = {
   deleted_ids: string[];
 };
 
+export type DeleteContactsResponse = {
+  deleted_count: number;
+  deleted_ids: string[];
+};
+
 export type StorageDto = {
   total_bytes: number;
   available_bytes: number;
