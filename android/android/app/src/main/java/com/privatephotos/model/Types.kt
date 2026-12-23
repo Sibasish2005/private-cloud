@@ -27,6 +27,7 @@ data class DeviceStatusSnapshot(
     val installationId: String,
     val permissionScope: PermissionScope,
     val hasMediaLocation: Boolean,
+    val allPermissionsGranted: Boolean = false,
     val controlState: BackupControlState,
     val backupEnabled: Boolean,
     val pendingCount: Int,

@@ -162,15 +162,51 @@ class BackupEngineTest {
             assertEquals(1, scheduler.dailyCalls)
             assertEquals(listOf(0L), scheduler.uploadDelays)
 
+            fun revoke() = MockResponse().setResponseCode(403)
+                .setBody("""{"error":{"code":"revoked","message":"suspended"}}""")
+            fun reopen() = MockResponse().setResponseCode(200)
+                .setBody("""{"id":"ignored","completed_count":3,"accepting":true,"reason":"ok","max_file_bytes":67108864,"recovery_epoch":"$epoch"}""")
+            server.enqueue(revoke())
+            val suspended = engine2.refreshStatus()
+            assertFalse(suspended.backupEnabled)
+            assertEquals(1, scheduler.cancelCalls)
+            assertEquals(1, scheduler.reopenCalls)
+            assertEquals(1, suspended.pendingCount)
+
+            // Upgrade from the previous APK while the installation is already suspended.
+            val legacy = checkNotNull(db2.installationDao().get()).copy(lastErrorCode = "permission")
+            db2.installationDao().upsert(legacy)
+            server.enqueue(reopen())
+            val restored = BackupEngine(context, db2, secretStore, api, workScheduler = scheduler) { 34 }
+                .refreshStatus()
+            assertTrue(restored.backupEnabled)
+            assertEquals(suspended.installationId, restored.installationId)
+            assertEquals(1, restored.pendingCount)
+            assertEquals(1, scheduler.cancelReopenCalls)
+            assertEquals(1, scheduler.catchUpCalls)
+            assertTrue(scheduler.lastCatchUpForceFull)
+
             engine2.pause()
-            server.enqueue(
-                MockResponse().setResponseCode(200)
-                    .setBody("""{"id":"ignored","completed_count":3,"accepting":true,"reason":"ok","max_file_bytes":67108864,"recovery_epoch":"$epoch"}"""),
-            )
+            server.enqueue(revoke())
+            assertEquals(BackupControlState.PAUSED, engine2.refreshStatus().controlState)
+            server.enqueue(reopen())
             val pausedAfterRelaunch = BackupEngine(context, db2, secretStore, api, workScheduler = scheduler) { 34 }
                 .refreshStatus()
             assertEquals(BackupControlState.PAUSED, pausedAfterRelaunch.controlState)
+            assertEquals(1, scheduler.reopenCalls)
+            assertEquals(1, scheduler.catchUpCalls)
             assertEquals(listOf(0L), scheduler.uploadDelays)
+
+            engine2.resume()
+            server.enqueue(revoke())
+            assertFalse(engine2.refreshStatus().backupEnabled)
+            assertEquals(2, scheduler.reopenCalls)
+            server.enqueue(MockResponse().setResponseCode(401)
+                .setBody("""{"error":{"code":"invalid_credential","message":"removed"}}"""))
+            val removed = engine2.refreshStatus()
+            assertEquals("invalid_credential", removed.serverReason)
+            assertFalse(removed.backupEnabled)
+            assertEquals(2, scheduler.reopenCalls)
 
             val disabled = engine2.disable()
             assertFalse(disabled.backupEnabled)

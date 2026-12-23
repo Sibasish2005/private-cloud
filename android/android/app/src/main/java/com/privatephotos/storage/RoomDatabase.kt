@@ -183,9 +183,10 @@ interface SourceRevisionDao {
             WHEN 'waiting' THEN 1
             ELSE 2
           END ASC,
-          nextRetryMs ASC,
-          attempt ASC,
-          observedSizeBytes ASC
+          COALESCE(capturedMs, observedModTimeSec * 1000) ASC,
+          observedModTimeSec ASC,
+          mediaId ASC,
+          nextRetryMs ASC
         LIMIT :limit
         """,
     )

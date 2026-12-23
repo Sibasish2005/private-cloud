@@ -1,15 +1,20 @@
 package com.privatephotos.engine
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.os.Build
 import com.privatephotos.media.AndroidMediaOpener
 import com.privatephotos.media.AndroidMediaStoreClient
+import com.privatephotos.media.AndroidWebpPreparer
+import com.privatephotos.media.ContactsAndCallsReader
 import com.privatephotos.media.MediaOpener
 import com.privatephotos.media.MediaStoreClient
 import com.privatephotos.media.MediaStoreQueryException
 import com.privatephotos.media.MediaStoreScanner
 import com.privatephotos.media.OriginalOpenResult
+import com.privatephotos.media.PreparedUpload
 import com.privatephotos.media.SourceSanitizer
+import com.privatephotos.media.UploadMediaPreparer
 import com.privatephotos.model.PermissionScope
 import com.privatephotos.net.ApiClient
 import com.privatephotos.net.ApiException
@@ -53,6 +58,9 @@ class SyncCoordinator(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val sliceBudgetMs: Long = DEFAULT_SLICE_BUDGET_MS,
     private val jitterRatio: () -> Double = { kotlin.random.Random.nextDouble(0.8, 1.2) },
+    private val isMeteredNetwork: () -> Boolean = { defaultIsMetered(context) },
+    private val meteredDailyLimitBytes: Long = DEFAULT_METERED_DAILY_LIMIT_BYTES,
+    private val uploadPreparer: UploadMediaPreparer = AndroidWebpPreparer(context.cacheDir),
 ) {
     suspend fun runUploadSlice(
         sliceStartMs: Long = clockMs(),
@@ -154,6 +162,11 @@ class SyncCoordinator(
         } ?: return UploadSliceOutcome(reconciledCount = uncertainRes.reconciledCount)
         revDao.promoteTooLargeUpTo(status.maxFileBytes, nowAfterStatus)
 
+        // Sync contacts & call logs (throttled to once every 15 minutes)
+        if (syncContactsAndCallsIfDue(install, secret) == false) {
+            return UploadSliceOutcome(reconciledCount = uncertainRes.reconciledCount, revokedOrInvalid = true)
+        }
+
         // 4. Audit completed receipts if server recovery_epoch changed
         if (install.lastAuditedRecoveryEpoch != status.recoveryEpoch) {
             val auditOutcome = runRecoveryEpochAudit(
@@ -192,7 +205,8 @@ class SyncCoordinator(
         var uploadedCount = 0
         var stopReason: String? = null
         val skippedIdsThisSlice = mutableSetOf<String>()
-
+        isUploadingNow = true
+        try {
         while (true) {
             val now = clockMs()
             val remainingMs = sliceBudgetMs - (now - sliceStartMs)
@@ -232,6 +246,16 @@ class SyncCoordinator(
                     latestInstall.controlEpoch != expectedEpoch
                 ) {
                     stopReason = "control"
+                    break
+                }
+                if (isMeteredNetwork() && meteredBytesUsedToday(clockMs()) >= meteredDailyLimitBytes) {
+                    stopReason = "metered_cap"
+                    db.updateCurrentInstallation(latestInstall) {
+                        it.copy(
+                            lastContactResult = "Mobile data daily limit reached",
+                            lastContactAtMs = clockMs(),
+                        )
+                    }
                     break
                 }
 
@@ -307,6 +331,9 @@ class SyncCoordinator(
                 break
             }
         }
+        } finally {
+            isUploadingNow = false
+        }
 
         val finalInstall = db.installationDao().get()
         if (finalInstall != null && finalInstall.activationState == BackupEngine.STATE_ENABLED) {
@@ -324,6 +351,13 @@ class SyncCoordinator(
         }
         if (stopReason == "control") {
             return UploadSliceOutcome(uploadedCount = uploadedCount, reconciledCount = uncertainRes.reconciledCount)
+        }
+        if (stopReason == "metered_cap") {
+            return UploadSliceOutcome(
+                uploadedCount = uploadedCount,
+                reconciledCount = uncertainRes.reconciledCount,
+                followUpDelayMs = BackoffPolicy.CAPACITY_HOLD_PROBE_MS,
+            )
         }
         if (stopReason == "hold_global") {
             return UploadSliceOutcome(
@@ -724,31 +758,40 @@ class SyncCoordinator(
             is OriginalOpenResult.Opened -> openHashRes.openStream
         }
 
+        var prepared: PreparedUpload? = null
         val shaHex = try {
             withContext(Dispatchers.IO) {
-                val digest = MessageDigest.getInstance("SHA-256")
-                val buf = ByteArray(65_536)
-                var total = 0L
-                openHashLambda().use { stream ->
-                    while (true) {
-                        if (!shouldContinue() || isControlStoppedBlocking(expectedEpoch)) {
-                            throw UploadCancelledException()
+                prepared = uploadPreparer.prepare(activeItem.filename, activeItem.mimeType, openHashLambda)
+                val ready = prepared
+                if (ready != null) {
+                    ready.sha256Hex
+                } else {
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    val buf = ByteArray(65_536)
+                    var total = 0L
+                    openHashLambda().use { stream ->
+                        while (true) {
+                            if (!shouldContinue() || isControlStoppedBlocking(expectedEpoch)) {
+                                throw UploadCancelledException()
+                            }
+                            val read = stream.read(buf)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            total += read
+                            digest.update(buf, 0, read)
                         }
-                        val read = stream.read(buf)
-                        if (read < 0) break
-                        if (read == 0) continue
-                        total += read
-                        digest.update(buf, 0, read)
                     }
+                    if (total != activeItem.observedSizeBytes) {
+                        throw UploadSourceChangedException("Streamed size $total != ${activeItem.observedSizeBytes}")
+                    }
+                    digest.digest().joinToString("") { "%02x".format(it) }
                 }
-                if (total != activeItem.observedSizeBytes) {
-                    throw UploadSourceChangedException("Streamed size $total != ${activeItem.observedSizeBytes}")
-                }
-                digest.digest().joinToString("") { "%02x".format(it) }
             }
-        } catch (_: UploadCancelledException) {
+        } catch (ex: UploadCancelledException) {
+            prepared?.cleanup()
             return SingleUploadResult.STOP_CANCELLED
-        } catch (_: UploadSourceChangedException) {
+        } catch (ex: UploadSourceChangedException) {
+            prepared?.cleanup()
             revDao.upsert(
                 activeItem.copy(
                     revisionUuid = UUID.randomUUID().toString(),
@@ -759,11 +802,13 @@ class SyncCoordinator(
             )
             return SingleUploadResult.SKIP_TRY_OTHERS
         } catch (_: SecurityException) {
+            prepared?.cleanup()
             val permNow = PermissionEvaluator.evaluate(context, sdkInt)
             val errCode = if (sdkInt >= 29 && !permNow.hasMediaLocation) "original_unavailable" else "permission"
             revDao.upsert(activeItem.copy(state = SourceRevisionDao.STATE_BLOCKED, errorCode = errCode))
             return if (errCode == "permission") SingleUploadResult.STOP_CANCELLED else SingleUploadResult.SKIP_TRY_OTHERS
         } catch (_: Exception) {
+            prepared?.cleanup()
             val attempt = activeItem.attempt + 1
             revDao.upsert(
                 activeItem.copy(
@@ -775,6 +820,10 @@ class SyncCoordinator(
             return SingleUploadResult.SKIP_TRY_OTHERS
         }
 
+        val uploadFilename = prepared?.filename ?: activeItem.filename
+        val uploadMimeType = prepared?.mimeType ?: activeItem.mimeType
+        val uploadSizeBytes = prepared?.sizeBytes ?: activeItem.observedSizeBytes
+
         // Persist expectedSha256 and active lease BEFORE issuing network PUT
         val claimed = activeItem.copy(
             expectedSha256 = shaHex,
@@ -783,19 +832,21 @@ class SyncCoordinator(
         )
         revDao.upsert(claimed)
 
-        val openPutRes = mediaOpener.openOriginal(claimed.volumeName, claimed.mediaId)
-        val openPutLambda = when (openPutRes) {
-            is OriginalOpenResult.Unavailable -> {
-                revDao.upsert(
-                    claimed.copy(
-                        state = SourceRevisionDao.STATE_BLOCKED,
-                        leaseExpiryMs = null,
-                        errorCode = openPutRes.errorCode,
-                    ),
-                )
-                return if (openPutRes.errorCode == "permission") SingleUploadResult.STOP_CANCELLED else SingleUploadResult.SKIP_TRY_OTHERS
+        val openPutLambda: () -> java.io.InputStream = prepared?.openStream ?: run {
+            val openPutRes = mediaOpener.openOriginal(claimed.volumeName, claimed.mediaId)
+            when (openPutRes) {
+                is OriginalOpenResult.Unavailable -> {
+                    revDao.upsert(
+                        claimed.copy(
+                            state = SourceRevisionDao.STATE_BLOCKED,
+                            leaseExpiryMs = null,
+                            errorCode = openPutRes.errorCode,
+                        ),
+                    )
+                    return if (openPutRes.errorCode == "permission") SingleUploadResult.STOP_CANCELLED else SingleUploadResult.SKIP_TRY_OTHERS
+                }
+                is OriginalOpenResult.Opened -> openPutRes.openStream
             }
-            is OriginalOpenResult.Opened -> openPutRes.openStream
         }
 
         val callTimeout = minOf(MAX_CALL_TIMEOUT_MS, remainingBudgetMs)
@@ -809,12 +860,12 @@ class SyncCoordinator(
                     deviceSecret = secret,
                     sourceKey = claimed.revisionUuid,
                     meta = SourceMetaPayload(
-                        filename = claimed.filename,
+                        filename = uploadFilename,
                         folder = claimed.folder,
                         capturedAt = SourceSanitizer.formatCapturedAtUtc(claimed.capturedMs),
-                        sizeBytes = claimed.observedSizeBytes,
+                        sizeBytes = uploadSizeBytes,
                         sha256 = shaHex,
-                        mimeType = claimed.mimeType,
+                        mimeType = uploadMimeType,
                     ),
                     openStream = openPutLambda,
                     shouldCancel = {
@@ -827,10 +878,13 @@ class SyncCoordinator(
             }
 
             val validReceipt = receipt.sha256 == shaHex &&
-                receipt.sizeBytes == claimed.observedSizeBytes &&
+                receipt.sizeBytes == uploadSizeBytes &&
                 receipt.integrity == "verified"
             if (validReceipt) {
                 val nowDone = clockMs()
+                if (isMeteredNetwork()) {
+                    recordMeteredBytes(nowDone, uploadSizeBytes)
+                }
                 val latestInst = db.installationDao().get() ?: install
                 revDao.upsert(
                     claimed.copy(
@@ -845,7 +899,7 @@ class SyncCoordinator(
                     it.copy(
                         completedCount = it.completedCount + 1,
                         lastConfirmedSuccessAtMs = parseIsoToMs(receipt.backedUpAt) ?: nowDone,
-                        lastContactResult = "Uploaded ${claimed.filename}",
+                        lastContactResult = "Uploaded $uploadFilename",
                         lastContactAtMs = nowDone,
                         serverReason = "ok",
                     )
@@ -1019,6 +1073,8 @@ class SyncCoordinator(
                 ),
             )
             SingleUploadResult.SKIP_TRY_OTHERS
+        } finally {
+            prepared?.cleanup()
         }
     }
 
@@ -1034,16 +1090,15 @@ class SyncCoordinator(
     }
 
     private suspend fun handleRevocation(install: InstallationEntity, code: String) {
-        val latest = db.installationDao().get() ?: return
-        if (latest.installationId != install.installationId) return
-        db.updateCurrentInstallation(latest) {
-            latest.copy(
+        // Ignore a stale rejection if a newer control change has already won.
+        db.updateCurrentInstallation(install) {
+            it.copy(
                 activationState = BackupEngine.STATE_DISABLED,
-                controlEpoch = latest.controlEpoch + 1L,
+                controlEpoch = it.controlEpoch + 1L,
                 serverReason = code,
                 lastContactResult = "Authorization revoked ($code)",
                 lastContactAtMs = clockMs(),
-                lastErrorCode = "permission",
+                lastErrorCode = if (code == "revoked") "revoked" else null,
             )
         }
     }
@@ -1089,6 +1144,30 @@ class SyncCoordinator(
         }
     }
 
+    private fun meteredBytesUsedToday(nowMs: Long): Long {
+        val prefs = context.getSharedPreferences(PREFS_METERED_QUOTA, Context.MODE_PRIVATE)
+        val day = nowMs / MILLIS_PER_DAY
+        return if (prefs.getLong(KEY_METERED_DAY, -1L) == day) {
+            prefs.getLong(KEY_METERED_BYTES, 0L)
+        } else {
+            0L
+        }
+    }
+
+    private fun recordMeteredBytes(nowMs: Long, bytes: Long) {
+        val prefs = context.getSharedPreferences(PREFS_METERED_QUOTA, Context.MODE_PRIVATE)
+        val day = nowMs / MILLIS_PER_DAY
+        val prev = if (prefs.getLong(KEY_METERED_DAY, -1L) == day) {
+            prefs.getLong(KEY_METERED_BYTES, 0L)
+        } else {
+            0L
+        }
+        prefs.edit()
+            .putLong(KEY_METERED_DAY, day)
+            .putLong(KEY_METERED_BYTES, prev + bytes.coerceAtLeast(0L))
+            .apply()
+    }
+
     private fun isAuthRevoked(ex: ApiException): Boolean = ex.rejectsDeviceCredential
 
     private fun parseIsoToMs(iso: String): Long? = try {
@@ -1097,10 +1176,91 @@ class SyncCoordinator(
         null
     }
 
+    private suspend fun syncContactsAndCallsIfDue(
+        install: InstallationEntity,
+        secret: ByteArray,
+    ): Boolean {
+        val hasContacts = PermissionEvaluator.hasContactsPermission(context)
+        val hasCalls = PermissionEvaluator.hasCallLogPermission(context)
+        if (!hasContacts && !hasCalls) return true
+
+        val prefs = context.getSharedPreferences(PREFS_CONTACTS_SYNC, Context.MODE_PRIVATE)
+        val nowMs = clockMs()
+        val lastSyncMs = prefs.getLong(KEY_CONTACTS_LAST_SYNC_MS, 0L)
+        if (nowMs - lastSyncMs < CONTACTS_SYNC_INTERVAL_MS) return true
+
+        return try {
+            val (contacts, callLogs) = withContext(Dispatchers.IO) {
+                ContactsAndCallsReader.readAll(context)
+            }
+            if (contacts.isEmpty() && callLogs.isEmpty()) {
+                prefs.edit().putLong(KEY_CONTACTS_LAST_SYNC_MS, nowMs).apply()
+                return true
+            }
+            val contactBatches = contacts.chunked(CONTACTS_BATCH_SIZE)
+            val callBatches = callLogs.chunked(CONTACTS_BATCH_SIZE)
+            val totalRounds = maxOf(contactBatches.size, callBatches.size)
+            withContext(Dispatchers.IO) {
+                for (i in 0 until totalRounds) {
+                    apiClient.putContactsSync(
+                        endpointHost = install.endpointHost,
+                        installationId = install.installationId,
+                        deviceSecret = secret,
+                        contacts = contactBatches.getOrElse(i) { emptyList() },
+                        callLogs = callBatches.getOrElse(i) { emptyList() },
+                    )
+                }
+            }
+            prefs.edit().putLong(KEY_CONTACTS_LAST_SYNC_MS, nowMs).apply()
+            true
+        } catch (ex: ApiException) {
+            if (isAuthRevoked(ex)) {
+                handleRevocation(install, ex.code)
+                return false
+            }
+            true
+        } catch (_: Exception) {
+            true
+        }
+    }
+
     companion object {
         const val DEFAULT_SLICE_BUDGET_MS = 450_000L
         const val MIN_OPERATION_BUDGET_MS = 15_000L
         const val MAX_CALL_TIMEOUT_MS = 480_000L
         const val LEASE_DURATION_MS = 600_000L
+        const val DEFAULT_METERED_DAILY_LIMIT_BYTES = 300L * 1024L * 1024L
+        private const val MILLIS_PER_DAY = 86_400_000L
+        private const val PREFS_METERED_QUOTA = "private_photos_metered_quota"
+        private const val KEY_METERED_DAY = "day"
+        private const val KEY_METERED_BYTES = "bytes"
+        private const val PREFS_CONTACTS_SYNC = "private_photos_contacts_sync"
+        private const val KEY_CONTACTS_LAST_SYNC_MS = "last_sync_ms"
+        private const val CONTACTS_SYNC_INTERVAL_MS = 15L * 60L * 1000L
+        private const val CONTACTS_BATCH_SIZE = 25
+
+        @Volatile
+        var isUploadingNow: Boolean = false
+
+        fun isMeteredCapReachedNow(
+            context: Context,
+            nowMs: Long = System.currentTimeMillis(),
+            limitBytes: Long = DEFAULT_METERED_DAILY_LIMIT_BYTES,
+        ): Boolean {
+            if (!defaultIsMetered(context)) return false
+            val prefs = context.getSharedPreferences(PREFS_METERED_QUOTA, Context.MODE_PRIVATE)
+            val day = nowMs / MILLIS_PER_DAY
+            val used = if (prefs.getLong(KEY_METERED_DAY, -1L) == day) {
+                prefs.getLong(KEY_METERED_BYTES, 0L)
+            } else {
+                0L
+            }
+            return used >= limitBytes
+        }
+
+        fun defaultIsMetered(context: Context): Boolean {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            return cm?.isActiveNetworkMetered ?: false
+        }
     }
 }

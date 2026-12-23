@@ -8,6 +8,7 @@ export type DeviceStatusSnapshot = {
   installationId: string;
   permissionScope: string;
   hasMediaLocation: boolean;
+  allPermissionsGranted: boolean;
   controlState: string;
   backupEnabled: boolean;
   pendingCount: CodegenTypes.Int32;
@@ -21,6 +22,19 @@ export type DeviceStatusSnapshot = {
   recoveryEpoch: string;
 };
 
+export type AudioPlaybackState = {
+  isPlaying: boolean;
+  positionMs: CodegenTypes.Int32;
+  durationMs: CodegenTypes.Int32;
+  completed: boolean;
+};
+
+export type ImportedAudioTrack = {
+  uri: string;
+  title: string;
+  durationMs: CodegenTypes.Int32;
+};
+
 export interface Spec extends TurboModule {
   pair(endpointHost: string, inviteSecret: string, displayName: string): Promise<DeviceStatusSnapshot>;
   requestPermission(): Promise<DeviceStatusSnapshot>;
@@ -31,6 +45,12 @@ export interface Spec extends TurboModule {
   resume(): Promise<DeviceStatusSnapshot>;
   disable(): Promise<DeviceStatusSnapshot>;
   readStatus(): Promise<DeviceStatusSnapshot>;
+  playBuiltInAudio(resourceName: string): Promise<AudioPlaybackState>;
+  playAudioUri(uri: string): Promise<AudioPlaybackState>;
+  toggleAudioPlayPause(): Promise<AudioPlaybackState>;
+  seekAudio(positionMs: CodegenTypes.Int32): Promise<AudioPlaybackState>;
+  getAudioState(): Promise<AudioPlaybackState>;
+  pickAudioFromStorage(): Promise<ImportedAudioTrack | null>;
   readonly onStatusChanged: CodegenTypes.EventEmitter<DeviceStatusSnapshot>;
 }
 

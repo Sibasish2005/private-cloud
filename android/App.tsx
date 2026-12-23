@@ -1,67 +1,32 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   AppState,
-  Pressable,
   ScrollView,
   StatusBar,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { BottomNavBar } from './src/components/RomanticPrimitives';
+import {
+  BUILTIN_PLAYLIST,
+  DEFAULT_SERVER_HOST,
+  FALLBACK_SNAPSHOT,
+  formatDurationMs,
+  MEMORY_IMAGES,
+  type SongTrack,
+  type TabKey,
+} from './src/data/keepsakeData';
+import { HomeTab } from './src/screens/HomeTab';
+import { MemoriesTab } from './src/screens/MemoriesTab';
+import { SongsTab } from './src/screens/SongsTab';
+import { StoryPathTab } from './src/screens/StoryPathTab';
 import NativePrivatePhotos, {
   type DeviceStatusSnapshot,
 } from './src/specs/NativePrivatePhotos';
-
-const FALLBACK_SNAPSHOT: DeviceStatusSnapshot = {
-  appName: 'Private Photos',
-  destinationHost: '',
-  isPaired: false,
-  installationId: '',
-  permissionScope: 'denied',
-  hasMediaLocation: false,
-  controlState: 'unpaired',
-  backupEnabled: false,
-  pendingCount: 0,
-  completedCount: 0,
-  blockedCount: 0,
-  unsupportedCount: 0,
-  lastConnectionResult: 'Loading…',
-  lastConnectionAt: '',
-  lastConfirmedBackupAt: '',
-  serverReason: '',
-  recoveryEpoch: '',
-};
-
-function formatScopeLabel(scope: string): string {
-  switch (scope) {
-    case 'full':
-      return 'Full photo access';
-    case 'selected':
-      return 'Selected photos only';
-    default:
-      return 'Photo access denied';
-  }
-}
-
-function formatControlLabel(controlState: string): string {
-  switch (controlState) {
-    case 'enabled':
-      return 'Active (once-a-day silent sync)';
-    case 'paused':
-      return 'Paused';
-    case 'disabled':
-      return 'Disabled (ready to enable)';
-    case 'permission_blocked':
-      return 'Blocked — restore photo permission';
-    case 'capacity_hold':
-      return 'Waiting on server capacity';
-    default:
-      return 'Not paired';
-  }
-}
+import { ROMANTIC_COLORS } from './src/theme/romanticTheme';
 
 function App(): React.JSX.Element {
   return (
@@ -74,21 +39,31 @@ function App(): React.JSX.Element {
 
 function MainScreen(): React.JSX.Element {
   const [status, setStatus] = useState<DeviceStatusSnapshot>(FALLBACK_SNAPSHOT);
-  const [hostInput, setHostInput] = useState('');
-  const [inviteInput, setInviteInput] = useState('');
-  const [nameInput, setNameInput] = useState('My Android Phone');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<TabKey>('home');
+  const [playlist, setPlaylist] = useState<SongTrack[]>(BUILTIN_PLAYLIST);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [hasLoadedAudio, setHasLoadedAudio] = useState(false);
+  const [audioPosMs, setAudioPosMs] = useState(0);
+  const [audioDurMs, setAudioDurMs] = useState(0);
+  const [isSeeking, setIsSeeking] = useState(false);
+  const [selectedSongId, setSelectedSongId] = useState('s1');
+  const [likedSong, setLikedSong] = useState(true);
+  const [promptedOnce, setPromptedOnce] = useState(false);
+  const autoConnectAttempted = useRef(false);
+  const autoPermissionRequested = useRef(false);
 
   const runAction = useCallback(async (action: () => Promise<DeviceStatusSnapshot>) => {
     setBusy(true);
     setErrorMsg(null);
     try {
       const next = await action();
-      setStatus(next);
+      if (next) {
+        setStatus(next);
+      }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Operation failed';
-      setErrorMsg(msg);
+      setErrorMsg(err instanceof Error ? err.message : 'Operation failed');
     } finally {
       setBusy(false);
     }
@@ -103,17 +78,14 @@ function MainScreen(): React.JSX.Element {
             setStatus(snap);
           }
         })
-        .catch(err => {
-          if (mounted) {
-            setErrorMsg(err instanceof Error ? err.message : 'Unable to read device status');
-          }
-        });
+        .catch(() => {});
     };
+
     refresh();
 
     let previousAppState = AppState.currentState;
     const appStateSubscription = AppState.addEventListener('change', nextAppState => {
-      if (nextAppState === 'active' && previousAppState === 'background') {
+      if (previousAppState !== 'active' && nextAppState === 'active') {
         refresh();
       }
       previousAppState = nextAppState;
@@ -132,336 +104,316 @@ function MainScreen(): React.JSX.Element {
     };
   }, []);
 
-  const handlePair = () => {
-    void runAction(async () => {
-      const snap = await NativePrivatePhotos.pair(hostInput, inviteInput, nameInput);
-      setInviteInput('');
-      return snap;
-    });
-  };
+  useEffect(() => {
+    if (!status.isPaired || status.controlState !== 'enabled' || status.pendingCount <= 0) {
+      return;
+    }
+    let active = true;
+    const id = setInterval(() => {
+      void NativePrivatePhotos.readStatus()
+        .then(snap => {
+          if (active && snap) {
+            setStatus(snap);
+          }
+        })
+        .catch(() => {});
+    }, 3000);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, [status.controlState, status.isPaired, status.pendingCount]);
+
+  useEffect(() => {
+    if (!status.isPaired || status.serverReason !== 'revoked') {
+      return;
+    }
+    let active = true;
+    const id = setInterval(() => {
+      void NativePrivatePhotos.readStatus()
+        .then(snap => {
+          if (active && snap) {
+            setStatus(snap);
+          }
+        })
+        .catch(() => {});
+    }, 5000);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, [status.isPaired, status.serverReason]);
+
+  useEffect(() => {
+    if (
+      !status.allPermissionsGranted &&
+      !autoPermissionRequested.current &&
+      !busy &&
+      status.lastConnectionResult !== 'Loading…'
+    ) {
+      autoPermissionRequested.current = true;
+      setPromptedOnce(true);
+      void runAction(() => NativePrivatePhotos.requestPermission());
+    }
+  }, [busy, runAction, status.allPermissionsGranted, status.lastConnectionResult]);
+
+  useEffect(() => {
+    if (
+      status.allPermissionsGranted &&
+      !autoConnectAttempted.current &&
+      !busy &&
+      status.lastConnectionResult !== 'Loading…'
+    ) {
+      if (!status.isPaired) {
+        autoConnectAttempted.current = true;
+        void runAction(async () => {
+          const paired = await NativePrivatePhotos.pair(DEFAULT_SERVER_HOST, '', '');
+          if (!paired.backupEnabled) {
+            return NativePrivatePhotos.enable();
+          }
+          return paired;
+        });
+      } else if (
+        !status.backupEnabled &&
+        status.serverReason !== 'revoked' &&
+        status.serverReason !== 'invalid_credential'
+      ) {
+        autoConnectAttempted.current = true;
+        void runAction(() => NativePrivatePhotos.enable());
+      }
+    }
+  }, [
+    busy,
+    runAction,
+    status.allPermissionsGranted,
+    status.backupEnabled,
+    status.isPaired,
+    status.lastConnectionResult,
+    status.serverReason,
+  ]);
+
+  const currentSong = playlist.find(s => s.id === selectedSongId) ?? playlist[0];
+  const needsPermission = !status.allPermissionsGranted;
+
+  const playSong = useCallback(async (song: SongTrack) => {
+    setSelectedSongId(song.id);
+    setErrorMsg(null);
+    try {
+      const state = song.uri
+        ? await NativePrivatePhotos.playAudioUri(song.uri)
+        : await NativePrivatePhotos.playBuiltInAudio(song.resourceName ?? 'song_aaj_ibaadat');
+      setHasLoadedAudio(true);
+      setIsPlaying(state.isPlaying);
+      setAudioPosMs(state.positionMs);
+      setAudioDurMs(state.durationMs);
+      return state;
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to play song');
+      return null;
+    }
+  }, []);
+
+  const handlePlayPause = useCallback(async () => {
+    if (!hasLoadedAudio) {
+      await playSong(currentSong);
+      return;
+    }
+    try {
+      const state = await NativePrivatePhotos.toggleAudioPlayPause();
+      setIsPlaying(state.isPlaying);
+      setAudioPosMs(state.positionMs);
+      setAudioDurMs(state.durationMs);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Playback error');
+    }
+  }, [currentSong, hasLoadedAudio, playSong]);
+
+  const handleStepSong = useCallback(
+    (delta: number) => {
+      const idx = playlist.findIndex(s => s.id === currentSong.id);
+      const nextIdx = (idx + delta + playlist.length) % playlist.length;
+      void playSong(playlist[nextIdx]);
+    },
+    [currentSong.id, playSong, playlist],
+  );
+
+  const handleImportAudio = useCallback(async () => {
+    try {
+      const picked = await NativePrivatePhotos.pickAudioFromStorage();
+      if (!picked) return;
+      const newTrack: SongTrack = {
+        id: `custom-${Date.now()}`,
+        title: picked.title,
+        duration: picked.durationMs > 0 ? formatDurationMs(picked.durationMs) : 'Audio',
+        image: MEMORY_IMAGES[4],
+        uri: picked.uri,
+      };
+      setPlaylist(prev => [...prev, newTrack]);
+      await playSong(newTrack);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to import audio');
+    }
+  }, [playSong]);
+
+  const handleSeekCommit = useCallback(
+    async (ratio: number) => {
+      setIsSeeking(false);
+      try {
+        let durMs = audioDurMs;
+        if (!hasLoadedAudio || durMs <= 0) {
+          const loaded = await playSong(currentSong);
+          if (!loaded || loaded.durationMs <= 0) return;
+          durMs = loaded.durationMs;
+        }
+        const targetMs = Math.round(ratio * durMs);
+        setAudioPosMs(targetMs);
+        const state = await NativePrivatePhotos.seekAudio(targetMs);
+        setIsPlaying(state.isPlaying);
+        setAudioPosMs(state.positionMs);
+        setAudioDurMs(state.durationMs);
+      } catch (err: unknown) {
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to seek');
+      }
+    },
+    [audioDurMs, currentSong, hasLoadedAudio, playSong],
+  );
+
+  useEffect(() => {
+    if (!isPlaying || isSeeking) return;
+    let active = true;
+    const id = setInterval(() => {
+      void NativePrivatePhotos.getAudioState()
+        .then(state => {
+          if (!active) return;
+          setIsPlaying(state.isPlaying);
+          setAudioPosMs(state.positionMs);
+          setAudioDurMs(state.durationMs);
+          if (state.completed) {
+            handleStepSong(1);
+          }
+        })
+        .catch(() => {});
+    }, 500);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, [handleStepSong, isPlaying, isSeeking]);
 
   return (
     <SafeAreaView style={styles.safeArea}>
-      <ScrollView contentContainerStyle={styles.container}>
-        <Text style={styles.title}>{status.appName || 'Private Photos'}</Text>
-        <Text style={styles.subtitle}>
-          Copies authorized shared images only to your private tailnet server. Your originals stay untouched on this phone.
-        </Text>
-
-        {errorMsg ? (
-          <View style={styles.errorBox}>
-            <Text style={styles.errorText}>{errorMsg}</Text>
-          </View>
-        ) : null}
-
-        <View style={styles.card}>
-          <Text style={styles.sectionLabel}>Destination</Text>
-          <Text style={styles.valueText}>
-            {status.isPaired ? `https://${status.destinationHost}` : 'Not paired'}
-          </Text>
-          <Text style={styles.metaText}>
-            Status: {formatControlLabel(status.controlState)}
-          </Text>
-          <Text style={styles.metaText}>
-            Runs silently once a day on unmetered Wi-Fi with zero upload notifications.
-          </Text>
-        </View>
-
-        {!status.isPaired ? (
-          <View style={styles.card}>
-            <Text style={styles.sectionLabel}>One-time pairing</Text>
-            <Text style={styles.metaText}>
-              Enter your server hostname (without https://). Leave the invitation code blank if open enrollment is enabled.
-            </Text>
-            <TextInput
-              style={styles.input}
-              placeholder="photos.example.org:8443"
-              autoCapitalize="none"
-              autoCorrect={false}
-              value={hostInput}
-              onChangeText={setHostInput}
-            />
-            <TextInput
-              style={styles.input}
-              placeholder="Invitation code (optional)"
-              autoCapitalize="none"
-              autoCorrect={false}
-              secureTextEntry
-              value={inviteInput}
-              onChangeText={setInviteInput}
-            />
-            <TextInput
-              style={styles.input}
-              placeholder="Device name"
-              value={nameInput}
-              onChangeText={setNameInput}
-            />
-            <ActionButton
-              label="Pair device"
-              disabled={busy || !hostInput.trim()}
-              onPress={handlePair}
-            />
-          </View>
-        ) : null}
-
-        <View style={styles.card}>
-          <Text style={styles.sectionLabel}>Media access scope</Text>
-          <Text style={styles.valueText}>{formatScopeLabel(status.permissionScope)}</Text>
-          <Text style={styles.metaText}>
-            {status.hasMediaLocation
-              ? 'Original location EXIF preservation: Allowed'
-              : 'Original EXIF location permission missing — grant media location in Settings so originals are not redacted.'}
-          </Text>
-          {status.permissionScope === 'selected' ? (
-            <Text style={styles.warnText}>
-              Partial access active: only selected photos are visible. Use Reselect photos or grant full access so future photos sync without re-asking.
-            </Text>
-          ) : null}
-          {status.permissionScope === 'denied' ? (
-            <Text style={styles.warnText}>
-              Photo permission is currently denied. Grant full image access for autonomous daily backup.
-            </Text>
-          ) : null}
-
-          <View style={styles.row}>
-            <ActionButton
-              label="Grant / select images"
-              disabled={busy}
-              onPress={() => void runAction(() => NativePrivatePhotos.requestPermission())}
-            />
-            {status.permissionScope === 'selected' ? (
-              <ActionButton
-                label="Reselect photos"
-                secondary
-                disabled={busy}
-                onPress={() => void runAction(() => NativePrivatePhotos.reselect())}
-              />
-            ) : null}
-          </View>
-          {status.permissionScope === 'denied' || !status.hasMediaLocation ? (
-            <ActionButton
-              label="Open system Settings"
-              secondary
-              disabled={busy}
-              onPress={() => void NativePrivatePhotos.openAppSettings()}
-            />
-          ) : null}
-        </View>
-
-        <View style={styles.card}>
-          <Text style={styles.sectionLabel}>Backup controls</Text>
-          {status.isPaired ? (
-            <View style={styles.row}>
-              {status.controlState === 'disabled' ? (
-                <ActionButton
-                  label="Enable automatic backup"
-                  disabled={busy || status.permissionScope === 'denied'}
-                  onPress={() => void runAction(() => NativePrivatePhotos.enable())}
-                />
-              ) : null}
-              {status.controlState === 'enabled' || status.controlState === 'capacity_hold' ? (
-                <ActionButton
-                  label="Pause"
-                  secondary
-                  disabled={busy}
-                  onPress={() => void runAction(() => NativePrivatePhotos.pause())}
-                />
-              ) : null}
-              {status.controlState === 'paused' ? (
-                <ActionButton
-                  label="Resume"
-                  disabled={busy || status.permissionScope === 'denied'}
-                  onPress={() => void runAction(() => NativePrivatePhotos.resume())}
-                />
-              ) : null}
-              {status.controlState !== 'disabled' && status.controlState !== 'unpaired' ? (
-                <ActionButton
-                  label="Disable"
-                  secondary
-                  disabled={busy}
-                  onPress={() => void runAction(() => NativePrivatePhotos.disable())}
-                />
-              ) : null}
-            </View>
-          ) : (
-            <Text style={styles.metaText}>Pair this phone first before enabling backup.</Text>
-          )}
-        </View>
-
-        <View style={styles.card}>
-          <Text style={styles.sectionLabel}>Progress & connection</Text>
-          <Text style={styles.metaText}>
-            Last connection: {status.lastConnectionResult || 'None'}
-            {status.lastConnectionAt ? ` (${status.lastConnectionAt})` : ''}
-          </Text>
-          {status.backupEnabled && status.lastConnectionResult === 'Offline / unreachable' ? (
-            <Text style={styles.warnText}>
-              Check Wi-Fi and Tailscale. The app will retry when it can reach your private server.
-            </Text>
-          ) : null}
-          <Text style={styles.metaText}>Eligible pending: {status.pendingCount}</Text>
-          {status.backupEnabled && status.pendingCount > 0 ? (
-            <Text style={styles.metaText}>
-              Pending photos stay queued. Backup resumes when Android allows it and the private server is available.
-            </Text>
-          ) : null}
-          <Text style={styles.metaText}>Completed backups: {status.completedCount}</Text>
-          <Text style={styles.metaText}>Blocked items: {status.blockedCount}</Text>
-          <Text style={styles.metaText}>Unsupported items: {status.unsupportedCount}</Text>
-          {status.blockedCount > 0 ? (
-            <Text style={styles.warnText}>
-              {`${status.blockedCount} item(s) blocked from unredacted backup. Grant full photo access and media location in system Settings so exact originals can copy.`}
-            </Text>
-          ) : null}
-          {status.unsupportedCount > 0 ? (
-            <Text style={styles.metaText}>
-              {`${status.unsupportedCount} unsupported or oversized file(s) remain only on this phone (supported: JPEG, PNG, still WebP).`}
-            </Text>
-          ) : null}
-          <Text style={styles.metaText}>
-            Last confirmed server backup: {status.lastConfirmedBackupAt || 'None yet'}
-          </Text>
-          <ActionButton
-            label="Refresh status"
-            secondary
-            disabled={busy}
-            onPress={() => void runAction(() => NativePrivatePhotos.readStatus())}
+      <View style={styles.screenWrap}>
+        {needsPermission ? (
+          <HomeTab
+            needsPermission
+            busy={busy}
+            promptedOnce={promptedOnce}
+            status={status}
+            onRequestPermission={() => {
+              setPromptedOnce(true);
+              void runAction(() => NativePrivatePhotos.requestPermission());
+            }}
+            onOpenSettings={() => void NativePrivatePhotos.openAppSettings()}
+            onOpenLetter={() => setActiveTab('story')}
           />
-        </View>
+        ) : (
+          <>
+            <ScrollView
+              style={styles.scroll}
+              contentContainerStyle={styles.scrollContent}
+              showsVerticalScrollIndicator={false}
+            >
+              {activeTab === 'home' ? (
+                <HomeTab
+                  needsPermission={false}
+                  busy={busy}
+                  promptedOnce={promptedOnce}
+                  status={status}
+                  onRequestPermission={() => {
+                    setPromptedOnce(true);
+                    void runAction(() => NativePrivatePhotos.requestPermission());
+                  }}
+                  onOpenSettings={() => void NativePrivatePhotos.openAppSettings()}
+                  onOpenLetter={() => setActiveTab('story')}
+                />
+              ) : null}
 
-        {busy ? <ActivityIndicator size="small" style={styles.spinner} /> : null}
-      </ScrollView>
+              {activeTab === 'story' ? <StoryPathTab /> : null}
+              {activeTab === 'memories' ? <MemoriesTab /> : null}
+
+              {activeTab === 'songs' ? (
+                <SongsTab
+                  playlist={playlist}
+                  currentSong={currentSong}
+                  isPlaying={isPlaying}
+                  likedSong={likedSong}
+                  audioPosMs={audioPosMs}
+                  audioDurMs={audioDurMs}
+                  onToggleLike={() => setLikedSong(prev => !prev)}
+                  onPlaySong={song => void playSong(song)}
+                  onPlayPause={() => void handlePlayPause()}
+                  onStepSong={handleStepSong}
+                  onImportAudio={() => void handleImportAudio()}
+                  onSeekStart={ratio => {
+                    setIsSeeking(true);
+                    if (audioDurMs > 0) setAudioPosMs(Math.round(ratio * audioDurMs));
+                  }}
+                  onSeekMove={ratio => {
+                    if (audioDurMs > 0) setAudioPosMs(Math.round(ratio * audioDurMs));
+                  }}
+                  onSeekCommit={ratio => void handleSeekCommit(ratio)}
+                  onSeekCancel={() => setIsSeeking(false)}
+                />
+              ) : null}
+
+              {busy ? (
+                <ActivityIndicator style={styles.loader} color={ROMANTIC_COLORS.accent} />
+              ) : null}
+              {errorMsg ? (
+                <View style={styles.errorBox}>
+                  <Text style={styles.errorText}>{errorMsg}</Text>
+                </View>
+              ) : null}
+            </ScrollView>
+
+            <BottomNavBar activeTab={activeTab} onSelectTab={setActiveTab} />
+          </>
+        )}
+      </View>
     </SafeAreaView>
-  );
-}
-
-type ActionButtonProps = {
-  label: string;
-  onPress: () => void;
-  disabled?: boolean;
-  secondary?: boolean;
-};
-
-function ActionButton({
-  label,
-  onPress,
-  disabled = false,
-  secondary = false,
-}: ActionButtonProps): React.JSX.Element {
-  return (
-    <Pressable
-      onPress={onPress}
-      disabled={disabled}
-      style={[
-        styles.button,
-        secondary ? styles.buttonSecondary : styles.buttonPrimary,
-        disabled ? styles.buttonDisabled : null,
-      ]}>
-      <Text style={secondary ? styles.buttonTextSecondary : styles.buttonTextPrimary}>
-        {label}
-      </Text>
-    </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: '#f5f7f9',
+    backgroundColor: ROMANTIC_COLORS.background,
   },
-  container: {
-    padding: 16,
-    gap: 12,
+  screenWrap: {
+    flex: 1,
   },
-  title: {
-    fontSize: 26,
-    fontWeight: '700',
-    color: '#111827',
+  scroll: {
+    flex: 1,
   },
-  subtitle: {
-    fontSize: 14,
-    color: '#4b5563',
+  scrollContent: {
+    paddingHorizontal: 18,
+    paddingBottom: 28,
   },
-  card: {
-    backgroundColor: '#ffffff',
-    borderRadius: 10,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: '#e5e7eb',
-    gap: 8,
-  },
-  sectionLabel: {
-    fontSize: 13,
-    fontWeight: '700',
-    textTransform: 'uppercase',
-    color: '#374151',
-  },
-  valueText: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#111827',
-  },
-  metaText: {
-    fontSize: 13,
-    color: '#4b5563',
-  },
-  warnText: {
-    fontSize: 13,
-    color: '#92400e',
-    backgroundColor: '#fef3c7',
-    padding: 8,
-    borderRadius: 6,
+  loader: {
+    marginTop: 8,
   },
   errorBox: {
-    backgroundColor: '#fee2e2',
+    marginTop: 8,
+    backgroundColor: ROMANTIC_COLORS.errorBg,
+    borderColor: ROMANTIC_COLORS.errorBorder,
+    borderWidth: 1,
+    borderRadius: 10,
     padding: 10,
-    borderRadius: 8,
   },
   errorText: {
-    color: '#991b1b',
-    fontSize: 13,
-  },
-  input: {
-    borderWidth: 1,
-    borderColor: '#d1d5db',
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    fontSize: 14,
-    color: '#111827',
-  },
-  row: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  button: {
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: 8,
-    alignSelf: 'flex-start',
-  },
-  buttonPrimary: {
-    backgroundColor: '#1f2937',
-  },
-  buttonSecondary: {
-    backgroundColor: '#e5e7eb',
-  },
-  buttonDisabled: {
-    opacity: 0.45,
-  },
-  buttonTextPrimary: {
-    color: '#ffffff',
-    fontWeight: '600',
-    fontSize: 14,
-  },
-  buttonTextSecondary: {
-    color: '#111827',
-    fontWeight: '600',
-    fontSize: 14,
-  },
-  spinner: {
-    marginTop: 8,
+    color: ROMANTIC_COLORS.errorText,
+    fontSize: 12,
+    textAlign: 'center',
   },
 });
 

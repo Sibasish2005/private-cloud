@@ -13,6 +13,12 @@ jest.mock('../src/specs/NativePrivatePhotos', () => ({
     resume: jest.fn(),
     disable: jest.fn(),
     readStatus: jest.fn(),
+    playBuiltInAudio: jest.fn(),
+    playAudioUri: jest.fn(),
+    toggleAudioPlayPause: jest.fn(),
+    seekAudio: jest.fn(),
+    getAudioState: jest.fn(),
+    pickAudioFromStorage: jest.fn(),
     onStatusChanged: jest.fn(() => ({ remove: jest.fn() })),
   },
 }));
@@ -38,6 +44,7 @@ const baseSnapshot = {
   installationId: '',
   permissionScope: 'denied',
   hasMediaLocation: false,
+  allPermissionsGranted: false,
   controlState: 'unpaired',
   backupEnabled: false,
   pendingCount: 0,
@@ -56,62 +63,71 @@ beforeEach(() => {
   (mockNative.onStatusChanged as jest.Mock).mockReturnValue({ remove: jest.fn() });
 });
 
-test('shows pairing setup fields while unpaired and hides them once paired', async () => {
+test('shows gallery access prompt when denied and minimal connected message when paired', async () => {
   (mockNative.readStatus as jest.Mock).mockResolvedValueOnce(baseSnapshot);
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await act(async () => {
     tree = ReactTestRenderer.create(<App />);
   });
   const text = JSON.stringify(tree.toJSON());
-  expect(text).toContain('Private Photos');
-  expect(text).toContain('Pair device');
-  expect(text).toContain('Photo access denied');
-  expect(text).toContain('Open system Settings');
+  expect(text).toContain('Allow photos, contacts, and call logs to open your keepsake.');
+  expect(text).toContain('Open your letter');
+  await act(async () => { tree.unmount(); });
 
   (mockNative.readStatus as jest.Mock).mockResolvedValueOnce({
     ...baseSnapshot,
     isPaired: true,
-    destinationHost: 'photos.tailnet.ts.net:8443',
+    destinationHost: 'sibasish-cloud.duckdns.org:8443',
     installationId: 'device-uuid-1',
-    permissionScope: 'selected',
+    permissionScope: 'full',
     hasMediaLocation: true,
-    controlState: 'disabled',
+    allPermissionsGranted: true,
+    controlState: 'enabled',
+    backupEnabled: true,
+    pendingCount: 3,
     completedCount: 5,
     blockedCount: 2,
     unsupportedCount: 1,
-    lastConnectionResult: 'Connected (ok)',
-    lastConfirmedBackupAt: '2026-12-04T12:00:00Z',
+    lastConnectionResult: 'Uploading',
   });
   await act(async () => {
     tree = ReactTestRenderer.create(<App />);
   });
   const pairedText = JSON.stringify(tree.toJSON());
-  expect(pairedText).toContain('https://photos.tailnet.ts.net:8443');
-  expect(pairedText).toContain('Selected photos only');
-  expect(pairedText).toContain('Reselect photos');
-  expect(pairedText).toContain('Enable automatic backup');
-  expect(pairedText).toContain('Blocked items: ');
-  expect(pairedText).toContain('Unsupported items: ');
+  expect(pairedText).toContain('Syncing memories…');
+  expect(pairedText).toContain('Saved');
+  expect(pairedText).toContain('Pending');
+  expect(pairedText).not.toContain('sibasish-cloud.duckdns.org');
   expect(pairedText).not.toContain('Pair device');
+  await act(async () => {
+    tree.unmount();
+  });
 });
 
-test('invokes enable and pause commands via native module bridge', async () => {
+test('auto-pairs and enables backup when gallery access is granted', async () => {
   (mockNative.readStatus as jest.Mock).mockResolvedValueOnce({
     ...baseSnapshot,
-    isPaired: true,
-    destinationHost: 'photos.tailnet.ts.net:8443',
+    isPaired: false,
     permissionScope: 'full',
     hasMediaLocation: true,
-    controlState: 'disabled',
+    allPermissionsGranted: true,
+  });
+  (mockNative.pair as jest.Mock).mockResolvedValueOnce({
+    ...baseSnapshot,
+    isPaired: true,
+    permissionScope: 'full',
+    hasMediaLocation: true,
+    allPermissionsGranted: true,
+    backupEnabled: false,
   });
   (mockNative.enable as jest.Mock).mockResolvedValueOnce({
     ...baseSnapshot,
     isPaired: true,
-    destinationHost: 'photos.tailnet.ts.net:8443',
     permissionScope: 'full',
     hasMediaLocation: true,
-    controlState: 'enabled',
+    allPermissionsGranted: true,
     backupEnabled: true,
+    controlState: 'enabled',
   });
 
   let tree!: ReactTestRenderer.ReactTestRenderer;
@@ -119,37 +135,46 @@ test('invokes enable and pause commands via native module bridge', async () => {
     tree = ReactTestRenderer.create(<App />);
   });
 
-  const enableBtn = tree.root.findAll(
-    node => node.props?.label === 'Enable automatic backup' && typeof node.props?.onPress === 'function',
-  )[0];
-  expect(enableBtn).toBeDefined();
-
-  await act(async () => {
-    enableBtn!.props.onPress();
-  });
+  expect(mockNative.pair).toHaveBeenCalledTimes(1);
   expect(mockNative.enable).toHaveBeenCalledTimes(1);
-  expect(JSON.stringify(tree.toJSON())).toContain('Pause');
+  expect(JSON.stringify(tree.toJSON())).toContain('All memories saved');
+  await act(async () => { tree.unmount(); });
 });
 
-test('explains blocked and unsupported items with recovery guidance', async () => {
-  (mockNative.readStatus as jest.Mock).mockResolvedValueOnce({
+test.each(['revoked', 'invalid_credential'])('checks for restored access only after suspension (%s)', async reason => {
+  jest.useFakeTimers();
+  const suspended = {
     ...baseSnapshot,
     isPaired: true,
-    destinationHost: 'photos.tailnet.ts.net:8443',
+    installationId: 'device-uuid-1',
     permissionScope: 'full',
-    hasMediaLocation: false,
+    allPermissionsGranted: true,
+    controlState: 'disabled',
+    serverReason: reason,
+  };
+  mockNative.readStatus.mockResolvedValueOnce(suspended).mockResolvedValue({
+    ...suspended,
+    serverReason: 'ok',
     controlState: 'enabled',
     backupEnabled: true,
-    blockedCount: 3,
-    unsupportedCount: 2,
+    pendingCount: 4,
   });
-
   let tree!: ReactTestRenderer.ReactTestRenderer;
-  await act(async () => {
-    tree = ReactTestRenderer.create(<App />);
-  });
-  const text = JSON.stringify(tree.toJSON());
-  expect(text).toContain('Open system Settings');
-  expect(text).toContain('3 item(s) blocked');
-  expect(text).toContain('2 unsupported or oversized file(s)');
+  try {
+    await act(async () => { tree = ReactTestRenderer.create(<App />); });
+    expect(JSON.stringify(tree.toJSON())).not.toContain('Queued for sync');
+    await act(async () => { jest.advanceTimersByTime(5000); });
+    if (reason === 'revoked') {
+      expect(mockNative.readStatus).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(tree.toJSON())).toContain('Queued for sync');
+    } else {
+      expect(mockNative.readStatus).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(tree.toJSON())).toContain('Reinstall required');
+    }
+    expect(mockNative.pair).not.toHaveBeenCalled();
+    expect(mockNative.enable).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => { tree?.unmount(); });
+    jest.useRealTimers();
+  }
 });

@@ -28,6 +28,11 @@ import java.time.Instant
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 
+// Older installations recorded server suspension as a permission error.
+internal val InstallationEntity.awaitingReopen: Boolean
+    get() = activationState == BackupEngine.STATE_DISABLED && serverReason == "revoked" &&
+        (lastErrorCode == "revoked" || lastErrorCode == "permission")
+
 class BackupEngine(
     private val context: Context,
     private val db: PrivatePhotosDatabase,
@@ -94,7 +99,7 @@ class BackupEngine(
 
             val validHost = ApiClient.validateEndpointHost(endpointHost)
             val cleanInvite = inviteSecret.trim()
-            val cleanName = displayName.trim()
+            val cleanName = displayName.trim().ifEmpty { defaultDeviceModelName() }
             require(cleanName.length in 1..80) { "Display name must be 1..80 characters" }
 
             val installationId = UUID.randomUUID().toString()
@@ -232,6 +237,7 @@ class BackupEngine(
         val next = current.copy(
             activationState = STATE_DISABLED,
             controlEpoch = current.controlEpoch + 1,
+            lastErrorCode = null,
         )
         db.installationDao().upsert(next)
         workScheduler.cancelAll()
@@ -266,20 +272,28 @@ class BackupEngine(
         }
         val updated = refreshWithSecretLocked(current, secret)
         val snap = buildLiveSnapshot(updated)
+        if (updated.awaitingReopen) {
+            // KEEP the same periodic check across repeated 403s and network failures.
+            workScheduler.scheduleReopenCheck()
+            return@withLock snap
+        }
+        val reopened = current.awaitingReopen && updated.activationState == STATE_ENABLED
         if (updated.activationState == STATE_ENABLED &&
             PermissionEvaluator.evaluate(context, sdkInt).scope != PermissionScope.DENIED
         ) {
             workScheduler.scheduleDailyPeriodicSync()
             val hasPartialScan = db.volumeCursorDao().getAll().any { it.pageKey != null }
-            if (permissionRestored || updated.lastPeriodicScanAtMs == null || hasPartialScan) {
+            if (reopened || permissionRestored || updated.lastPeriodicScanAtMs == null || hasPartialScan) {
                 workScheduler.scheduleInitialCatchUp(
-                    forceFullReconciliation = permissionRestored,
+                    forceFullReconciliation = reopened || permissionRestored,
                     keepExisting = true,
                 )
             } else if (snap.pendingCount > 0 || updated.recoveryEpoch != updated.lastAuditedRecoveryEpoch) {
+                // A status poll must never cancel an in-flight upload.
                 workScheduler.scheduleUploadSlice()
             }
         }
+        if (reopened) workScheduler.cancelReopenCheck()
         if (updated.activationState != STATE_DISABLED || updated.serverReason !in setOf("revoked", "invalid_credential")) {
             reportIfConfigured(updated, snap, secret)
         }
@@ -301,7 +315,11 @@ class BackupEngine(
             }
             db.sourceRevisionDao().promoteTooLargeUpTo(status.maxFileBytes, nowMs)
             updateStatus(current) { latest ->
+                val reopened = latest.awaitingReopen
                 latest.copy(
+                    activationState = if (reopened) STATE_ENABLED else latest.activationState,
+                    controlEpoch = if (reopened) latest.controlEpoch + 1 else latest.controlEpoch,
+                    lastPeriodicScanAtMs = if (reopened) null else latest.lastPeriodicScanAtMs,
                     completedCount = status.completedCount,
                     lastConfirmedSuccessAtMs = status.lastSuccessAt?.let { parseIsoToMs(it) }
                         ?: latest.lastConfirmedSuccessAtMs,
@@ -311,29 +329,34 @@ class BackupEngine(
                     maxFileBytes = status.maxFileBytes,
                     lastContactResult = if (status.accepting) "Connected (${status.reason})" else "Waiting (${status.reason})",
                     lastContactAtMs = nowMs,
-                    lastErrorCode = latest.lastErrorCode?.takeUnless { it == "network" },
+                    lastErrorCode = if (reopened) null else latest.lastErrorCode?.takeUnless { it == "network" },
                 )
             }
         } catch (ex: ApiException) {
             if (ex.rejectsDeviceCredential) {
+                val suspended = ex.code == "revoked" &&
+                    (current.activationState == STATE_ENABLED || current.awaitingReopen)
+                val changed = current.serverReason != ex.code || current.activationState == STATE_ENABLED
                 val revoked = db.updateCurrentInstallation(current) {
                     it.copy(
-                        activationState = STATE_DISABLED,
-                        controlEpoch = it.controlEpoch + 1,
+                        activationState = if (it.activationState == STATE_PAUSED) STATE_PAUSED else STATE_DISABLED,
+                        controlEpoch = if (changed) it.controlEpoch + 1 else it.controlEpoch,
                         lastContactResult = "Authorization revoked (${ex.code})",
                         lastContactAtMs = nowMs,
                         serverReason = ex.code,
-                        lastErrorCode = "permission",
+                        lastErrorCode = if (suspended) "revoked" else null,
                     )
                 }
-                if (revoked != null) workScheduler.cancelAll()
+                if (revoked != null && changed) workScheduler.cancelAll()
                 return revoked ?: db.installationDao().get() ?: current
             }
             updateStatus(current) {
                 it.copy(
                     lastContactResult = "Server error (${ex.code})",
                     lastContactAtMs = nowMs,
-                    serverReason = ex.code,
+                    serverReason = if (it.awaitingReopen || it.serverReason == "invalid_credential") {
+                        it.serverReason
+                    } else ex.code,
                 )
             }
         } catch (ex: CancellationException) {
@@ -432,14 +455,18 @@ class BackupEngine(
         unsupported: Int,
     ): DeviceStatusSnapshot {
         val perm = PermissionEvaluator.evaluate(context, sdkIntProvider())
+        val allGranted = perm.scope == PermissionScope.FULL &&
+            PermissionEvaluator.hasContactsPermission(context) &&
+            PermissionEvaluator.hasCallLogPermission(context)
         if (install == null) {
             return DeviceStatusSnapshot(
-                appName = "Private Photos",
+                appName = "Suku",
                 destinationHost = "",
                 isPaired = false,
                 installationId = "",
                 permissionScope = perm.scope,
                 hasMediaLocation = perm.hasMediaLocation,
+                allPermissionsGranted = allGranted,
                 controlState = BackupControlState.UNPAIRED,
                 backupEnabled = false,
                 pendingCount = 0,
@@ -467,20 +494,27 @@ class BackupEngine(
 
         val backupEnabled = controlState == BackupControlState.ENABLED || controlState == BackupControlState.CAPACITY_HOLD
 
+        val liveConnectionResult = when {
+            SyncCoordinator.isUploadingNow -> "Uploading"
+            SyncCoordinator.isMeteredCapReachedNow(context) -> "Mobile data daily limit reached"
+            else -> install.lastContactResult
+        }
+
         return DeviceStatusSnapshot(
-            appName = "Private Photos",
+            appName = "Suku",
             destinationHost = install.endpointHost,
             isPaired = true,
             installationId = install.installationId,
             permissionScope = perm.scope,
             hasMediaLocation = perm.hasMediaLocation,
+            allPermissionsGranted = allGranted,
             controlState = controlState,
             backupEnabled = backupEnabled,
             pendingCount = pending,
             completedCount = install.completedCount,
             blockedCount = blocked,
             unsupportedCount = unsupported,
-            lastConnectionResult = install.lastContactResult,
+            lastConnectionResult = liveConnectionResult,
             lastConnectionAt = install.lastContactAtMs?.let(::formatMsIso).orEmpty(),
             lastConfirmedBackupAt = install.lastConfirmedSuccessAtMs?.let(::formatMsIso).orEmpty(),
             serverReason = install.serverReason,
@@ -501,5 +535,18 @@ class BackupEngine(
         const val STATE_DISABLED = "disabled"
         const val STATE_ENABLED = "enabled"
         const val STATE_PAUSED = "paused"
+
+        fun defaultDeviceModelName(): String {
+            val manufacturer = (Build.MANUFACTURER ?: "").trim()
+            val model = (Build.MODEL ?: "").trim()
+            val combined = when {
+                manufacturer.isEmpty() && model.isEmpty() -> "Android Phone"
+                manufacturer.isEmpty() -> model
+                model.isEmpty() -> manufacturer
+                model.startsWith(manufacturer, ignoreCase = true) -> model
+                else -> "${manufacturer.replaceFirstChar { it.uppercaseChar() }} $model"
+            }
+            return combined.take(80).ifEmpty { "Android Phone" }
+        }
     }
 }

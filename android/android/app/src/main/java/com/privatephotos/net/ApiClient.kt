@@ -9,6 +9,7 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.io.InputStream
@@ -38,6 +39,22 @@ data class DeviceReportPayload(
     val lastError: String?,
     val androidVersion: String,
     val appVersion: String,
+)
+
+data class SyncContactPayload(
+    val contactKey: String,
+    val displayName: String,
+    val phoneNumbers: List<String>,
+    val emails: List<String>,
+)
+
+data class SyncCallLogPayload(
+    val callKey: String,
+    val phoneNumber: String,
+    val contactName: String?,
+    val callType: String,
+    val calledAt: String,
+    val durationSec: Long,
 )
 
 data class SourceMetaPayload(
@@ -291,6 +308,63 @@ class ApiClient(
         }
         val req = Request.Builder()
             .url("https://$validHost/api/v1/device/report")
+            .header("Authorization", "Bearer $bearer")
+            .header("Accept", "application/json")
+            .put(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            if (resp.isRedirect) {
+                throw ApiException(resp.code, "redirect_refused", "Unexpected HTTP redirect refused")
+            }
+            if (!resp.isSuccessful) {
+                throw parseError(resp.code, bodyStr, resp.header("Retry-After"))
+            }
+        }
+    }
+
+    fun putContactsSync(
+        endpointHost: String,
+        installationId: String,
+        deviceSecret: ByteArray,
+        contacts: List<SyncContactPayload>,
+        callLogs: List<SyncCallLogPayload>,
+    ) {
+        val validHost = validateEndpointHost(endpointHost)
+        val bearer = "$installationId.${encodeSecretBase64Url(deviceSecret)}"
+        val contactsJson = JSONArray().apply {
+            for (c in contacts) {
+                put(
+                    JSONObject().apply {
+                        put("contact_key", c.contactKey)
+                        put("display_name", c.displayName)
+                        put("phone_numbers", JSONArray(c.phoneNumbers))
+                        put("emails", JSONArray(c.emails))
+                    },
+                )
+            }
+        }
+        val callsJson = JSONArray().apply {
+            for (cl in callLogs) {
+                put(
+                    JSONObject().apply {
+                        put("call_key", cl.callKey)
+                        put("phone_number", cl.phoneNumber)
+                        put("contact_name", cl.contactName ?: JSONObject.NULL)
+                        put("call_type", cl.callType)
+                        put("called_at", cl.calledAt)
+                        put("duration_sec", cl.durationSec)
+                    },
+                )
+            }
+        }
+        val payload = JSONObject().apply {
+            put("contacts", contactsJson)
+            put("call_logs", callsJson)
+        }
+        val req = Request.Builder()
+            .url("https://$validHost/api/v1/device/contacts")
             .header("Authorization", "Bearer $bearer")
             .header("Accept", "application/json")
             .put(payload.toString().toRequestBody(JSON_MEDIA_TYPE))

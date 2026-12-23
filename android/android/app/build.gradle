@@ -54,12 +54,23 @@ android {
         debug {
             signingConfig signingConfigs.debug
             buildConfigField "boolean", "USE_METRO", (!bundleDebug).toString()
+            if (bundleDebug) {
+                minifyEnabled true
+                shrinkResources true
+                proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+            }
         }
         release {
             signingConfig signingConfigs.release
             buildConfigField "boolean", "USE_METRO", "false"
-            minifyEnabled enableProguardInReleaseBuilds
+            minifyEnabled true
+            shrinkResources true
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+        }
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
     testOptions {

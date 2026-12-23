@@ -33,13 +33,19 @@ class PermissionEvaluatorTest {
     @Test
     fun permissionsToRequestMatchesApiLevelMatrix() {
         assertArrayEquals(
-            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE),
+            arrayOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.READ_CALL_LOG,
+            ),
             PermissionEvaluator.permissionsToRequest(28),
         )
         assertArrayEquals(
             arrayOf(
                 Manifest.permission.READ_EXTERNAL_STORAGE,
                 Manifest.permission.ACCESS_MEDIA_LOCATION,
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.READ_CALL_LOG,
             ),
             PermissionEvaluator.permissionsToRequest(29),
         )
@@ -47,6 +53,8 @@ class PermissionEvaluatorTest {
             arrayOf(
                 Manifest.permission.READ_MEDIA_IMAGES,
                 Manifest.permission.ACCESS_MEDIA_LOCATION,
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.READ_CALL_LOG,
             ),
             PermissionEvaluator.permissionsToRequest(33),
         )
@@ -55,6 +63,8 @@ class PermissionEvaluatorTest {
                 Manifest.permission.READ_MEDIA_IMAGES,
                 Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
                 Manifest.permission.ACCESS_MEDIA_LOCATION,
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.READ_CALL_LOG,
             ),
             PermissionEvaluator.permissionsToRequest(34),
         )

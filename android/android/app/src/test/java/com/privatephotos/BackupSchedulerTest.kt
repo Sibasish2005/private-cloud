@@ -9,7 +9,7 @@ import android.os.Looper
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
-import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
@@ -22,8 +22,10 @@ import com.privatephotos.storage.InstallationEntity
 import com.privatephotos.storage.PrivatePhotosDatabase
 import com.privatephotos.worker.AndroidWorkScheduler
 import com.privatephotos.worker.BackupWorkScheduler
+import com.privatephotos.worker.DailySyncWorker
 import com.privatephotos.worker.MediaContentObserver
 import com.privatephotos.worker.ScanWorker
+import com.privatephotos.worker.nextDailySync
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -34,6 +36,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -43,6 +47,11 @@ class RecordingWorkScheduler : BackupWorkScheduler {
     var dailyCalls = 0
     var uploadDelays = mutableListOf<Long>()
     var cancelCalls = 0
+    var reopenCalls = 0
+    var cancelReopenCalls = 0
+
+    override fun scheduleReopenCheck() { reopenCalls++ }
+    override fun cancelReopenCheck() { cancelReopenCalls++ }
 
     override fun scheduleInitialCatchUp(forceFullReconciliation: Boolean, keepExisting: Boolean) {
         catchUpCalls += 1
@@ -85,11 +94,79 @@ class BackupSchedulerTest {
     }
 
     @Test
+    fun suspendedDeviceKeepsOneNetworkCheckUntilReopened() {
+        val scheduler = AndroidWorkScheduler(context)
+        val wm = WorkManager.getInstance(context)
+        fun checkInfo() = wm.getWorkInfosForUniqueWork(AndroidWorkScheduler.UNIQUE_REOPEN_WORK).get().single()
+        scheduler.scheduleReopenCheck()
+        val check = checkInfo()
+        assertEquals(WorkInfo.State.ENQUEUED, check.state)
+        assertEquals(NetworkType.CONNECTED, check.constraints.requiredNetworkType)
+        assertEquals(TimeUnit.MINUTES.toMillis(15), check.periodicityInfo?.repeatIntervalMillis)
+        scheduler.scheduleReopenCheck()
+        assertEquals(check.id, checkInfo().id)
+        scheduler.cancelReopenCheck()
+        assertEquals(WorkInfo.State.CANCELLED, checkInfo().state)
+    }
+
+    @Test
+    fun targetsNextLocalTwoAmEvenWhenThePreviousRunWasLate() {
+        val two = ZonedDateTime.of(2026, 12, 21, 2, 0, 0, 0, ZoneId.of("Asia/Kolkata"))
+        assertEquals(two, nextDailySync(two.minusSeconds(1)))
+        assertEquals(two, nextDailySync(two.minusHours(4)))
+        assertEquals(two.plusDays(1), nextDailySync(two))
+        assertEquals(two.plusDays(1), nextDailySync(two.plusHours(5)))
+
+        // When 02:00 doesn't exist, use the first valid time and return to 02:00 the next day.
+        val spring = ZonedDateTime.of(2026, 3, 8, 1, 30, 0, 0, ZoneId.of("America/New_York"))
+        val afterGap = nextDailySync(spring)
+        assertEquals(3, afterGap.hour)
+        assertEquals(2, nextDailySync(afterGap).hour)
+    }
+
+    @Test
+    fun dailyWorkerReschedulesAndOnlyQueuesScanForEnabledDevice() = runTest {
+        val wm = WorkManager.getInstance(context)
+        val scheduler = AndroidWorkScheduler(context)
+        scheduler.scheduleDailyPeriodicSync()
+        fun daily() = wm.getWorkInfosForUniqueWork(AndroidWorkScheduler.UNIQUE_DAILY_WORK).get().single()
+        val id = daily().id
+        suspend fun runDaily() {
+            val worker = TestListenableWorkerBuilder<DailySyncWorker>(context).setId(id).build()
+            assertEquals(androidx.work.ListenableWorker.Result.success(), worker.doWork())
+        }
+        val db = PrivatePhotosDatabase.getInstance(context)
+        val paused = InstallationEntity(
+            installationId = UUID.randomUUID().toString(), endpointHost = "localhost:8443",
+            controlEpoch = 1L, activationState = BackupEngine.STATE_PAUSED,
+            encryptedSecretB64 = "test", secretIvB64 = "test", lastContactResult = "Paired",
+            lastContactAtMs = null, lastConfirmedSuccessAtMs = null,
+            serverReason = "ok", recoveryEpoch = "epoch", completedCount = 0,
+        )
+        db.installationDao().upsert(paused)
+        runDaily()
+        assertTrue(wm.getWorkInfosForUniqueWork(AndroidWorkScheduler.UNIQUE_SCAN_WORK).get().isEmpty())
+        db.installationDao().upsert(paused.copy(activationState = BackupEngine.STATE_ENABLED, controlEpoch = 2L))
+        runDaily()
+        assertEquals(1, wm.getWorkInfosForUniqueWork(AndroidWorkScheduler.UNIQUE_SCAN_WORK).get().size)
+        assertEquals(id, daily().id)
+        assertEquals(2, daily().generation)
+        assertEquals(nextDailySync(ZonedDateTime.now()).toInstant().toEpochMilli(), daily().nextScheduleTimeMillis)
+    }
+
+    @Test
     fun schedulesDaily24hSyncAndSilentWork() {
         val scheduler = AndroidWorkScheduler(context)
         val wm = WorkManager.getInstance(context)
 
+        wm.enqueueUniquePeriodicWork(
+            AndroidWorkScheduler.LEGACY_DAILY_WORK, ExistingPeriodicWorkPolicy.KEEP,
+            scheduler.dailyRequest().build(),
+        )
         scheduler.scheduleDailyPeriodicSync()
+        scheduler.scheduleDailyPeriodicSync()
+        assertEquals(WorkInfo.State.CANCELLED,
+            wm.getWorkInfosForUniqueWork(AndroidWorkScheduler.LEGACY_DAILY_WORK).get().single().state)
         val dailyInfos = wm.getWorkInfosForUniqueWork(AndroidWorkScheduler.UNIQUE_DAILY_WORK).get()
         assertEquals(1, dailyInfos.size)
         val daily = dailyInfos.first()
@@ -98,13 +175,14 @@ class BackupSchedulerTest {
             TimeUnit.HOURS.toMillis(24),
             daily.periodicityInfo?.repeatIntervalMillis,
         )
-        assertEquals(NetworkType.UNMETERED, daily.constraints.requiredNetworkType)
+        assertEquals(nextDailySync(ZonedDateTime.now()).toInstant().toEpochMilli(), daily.nextScheduleTimeMillis)
+        assertEquals(NetworkType.NOT_REQUIRED, daily.constraints.requiredNetworkType)
         assertTrue(daily.constraints.requiresBatteryNotLow())
 
         scheduler.scheduleUploadSlice(delayMs = 3_600_000L)
         val uploadInfos = wm.getWorkInfosForUniqueWork(AndroidWorkScheduler.UNIQUE_UPLOAD_WORK).get()
         assertEquals(1, uploadInfos.size)
-        assertEquals(NetworkType.UNMETERED, uploadInfos.first().constraints.requiredNetworkType)
+        assertEquals(NetworkType.CONNECTED, uploadInfos.first().constraints.requiredNetworkType)
         assertTrue(uploadInfos.first().constraints.requiresBatteryNotLow())
         assertEquals(WorkInfo.State.ENQUEUED, uploadInfos.first().state)
 
