@@ -954,15 +954,14 @@ fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     !crc
 }
 
-fn zip_entry_name(row: &crate::db::ImageRow) -> String {
-    let ext = match row.mime_type.as_str() {
+fn zip_entry_name(image_id: &str, filename: &str, mime_type: &str) -> String {
+    let ext = match mime_type {
         "image/jpeg" => "jpg",
         "image/png" => "png",
         "image/webp" => "webp",
         _ => "bin",
     };
-    let clean: String = row
-        .filename
+    let clean: String = filename
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
@@ -977,7 +976,7 @@ fn zip_entry_name(row: &crate::db::ImageRow) -> String {
         .map(|(s, _)| s)
         .unwrap_or(clean.as_str())
         .trim_matches('_');
-    let short_id: String = row.id.chars().filter(|c| *c != '-').take(8).collect();
+    let short_id: String = image_id.chars().filter(|c| *c != '-').take(8).collect();
     if stem.is_empty() {
         format!("{short_id}.{ext}")
     } else {
@@ -1109,8 +1108,11 @@ pub async fn get_gallery_zip(
     loop {
         let (rows, next) = state.db.query_gallery(&filter, 100, cursor).await?;
         for row in rows {
-            let (verified_row, canon_path, _) = verify_image_file_ready(&state, &row.id).await?;
-            entries.push((zip_entry_name(&verified_row), canon_path));
+            let (verified_row, canon_path, _) = verify_image_file_ready(&state, &row.image_id).await?;
+            entries.push((
+                zip_entry_name(&verified_row.id, &row.filename, &verified_row.mime_type),
+                canon_path,
+            ));
         }
         match next {
             Some(c) => cursor = Some(c),
