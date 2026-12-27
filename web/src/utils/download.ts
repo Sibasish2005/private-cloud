@@ -120,27 +120,37 @@ export async function downloadGalleryZipFromApi(
   let objectUrl: string | null = null;
 
   try {
-    const resp = await apiClient.fetchGalleryZipResponse(params, signal);
     const suggestedName = 'private-photos-backup.zip';
     const pickerWindow = window as SavePickerWindow;
 
-    if (typeof pickerWindow.showSaveFilePicker === 'function' && resp.body) {
+    if (typeof pickerWindow.showSaveFilePicker === 'function') {
+      let handle: { createWritable: () => Promise<WritableStream<Uint8Array>> };
       try {
-        const handle = await pickerWindow.showSaveFilePicker({
+        handle = await pickerWindow.showSaveFilePicker({
           suggestedName,
           types: [{ description: 'ZIP archive', accept: { 'application/zip': ['.zip'] } }],
         });
-        const writable = await handle.createWritable();
-        await resp.body.pipeTo(writable, { signal });
-        return;
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           return;
         }
         throw err;
       }
+      const resp = await apiClient.fetchGalleryZipResponse(params, signal);
+      if (!resp.body) {
+        throw new Error('Server did not return a ZIP stream');
+      }
+      const writable = await handle.createWritable();
+      try {
+        await resp.body.pipeTo(writable, { signal });
+      } catch (err) {
+        await writable.abort().catch(() => undefined);
+        throw err;
+      }
+      return;
     }
 
+    const resp = await apiClient.fetchGalleryZipResponse(params, signal);
     const blob = await resp.blob();
     objectUrl = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
