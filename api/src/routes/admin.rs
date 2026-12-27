@@ -992,9 +992,10 @@ struct ZipCentralEntry {
 }
 
 fn build_zip_store_archive(
+    staging_dir: &std::path::Path,
     entries: Vec<(String, std::path::PathBuf)>,
 ) -> std::io::Result<(std::fs::File, tempfile::TempPath, u64)> {
-    let (mut zip_file, temp_path) = tempfile::NamedTempFile::new()?.into_parts();
+    let (mut zip_file, temp_path) = tempfile::NamedTempFile::new_in(staging_dir)?.into_parts();
     let mut central: Vec<ZipCentralEntry> = Vec::with_capacity(entries.len());
     let mut offset: u64 = 0;
     let mut buf = vec![0u8; 64 * 1024];
@@ -1121,12 +1122,17 @@ pub async fn get_gallery_zip(
     }
 
     let read_permit = state.admission.try_acquire_read()?;
-    let (std_file, temp_path, total_len) = tokio::task::spawn_blocking(move || build_zip_store_archive(entries))
-        .await
-        .map_err(|_| ApiError::Internal)?
-        .map_err(|_| ApiError::Unavailable {
-            retry_after_secs: Some(2),
-        })?;
+    let staging_dir = state.config.staging_dir.clone();
+    let (std_file, temp_path, total_len) =
+        tokio::task::spawn_blocking(move || build_zip_store_archive(&staging_dir, entries))
+            .await
+            .map_err(|_| ApiError::Internal)?
+            .map_err(|err| {
+                tracing::error!(error = %err, "failed to build gallery zip archive");
+                ApiError::Unavailable {
+                    retry_after_secs: Some(2),
+                }
+            })?;
 
     let tokio_file = tokio::fs::File::from_std(std_file);
     let stream = PermittedFileStream {
