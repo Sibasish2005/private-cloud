@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiClient, ApiClientError } from '../api/client';
 import type { GalleryFilters, GalleryItemDto } from '../api/types';
 import { PreviewQueue } from '../hooks/usePreviewQueue';
-import { downloadOriginalFromApi } from '../utils/download';
+import { downloadGalleryZipFromApi, downloadOriginalFromApi } from '../utils/download';
 import { formatBytes, formatTimestamp, normalizeFolderFilter } from '../utils/format';
 
 type GalleryPageProps = {
@@ -38,6 +38,7 @@ export function GalleryPage({ apiClient, enabled }: GalleryPageProps) {
   const [cursorStack, setCursorStack] = useState<(string | null)[]>([null]);
 
   const [downloadingImageId, setDownloadingImageId] = useState<string | null>(null);
+  const [downloadingZip, setDownloadingZip] = useState(false);
   const downloadLockRef = useRef(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -135,6 +136,42 @@ export function GalleryPage({ apiClient, enabled }: GalleryPageProps) {
   const handleRefreshFirstPage = () => {
     setCursorStack([null]);
     void galleryQuery.refetch();
+  };
+
+  const handleDownloadAllZip = async () => {
+    if (downloadLockRef.current) {
+      return;
+    }
+    downloadLockRef.current = true;
+    setDownloadError(null);
+    setDownloadingZip(true);
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
+
+    try {
+      await downloadGalleryZipFromApi(
+        apiClient,
+        {
+          deviceId: appliedFilters.deviceId || undefined,
+          from: appliedFilters.fromUtc || undefined,
+          to: appliedFilters.toUtc || undefined,
+          folder: appliedFilters.folder || undefined,
+          q: appliedFilters.q || undefined,
+        },
+        controller.signal,
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      setDownloadError(err instanceof Error ? err.message : 'ZIP download failed.');
+    } finally {
+      downloadLockRef.current = false;
+      setDownloadingZip(false);
+      if (downloadAbortRef.current === controller) {
+        downloadAbortRef.current = null;
+      }
+    }
   };
 
   const handleDownloadOriginal = async (item: GalleryItemDto) => {
@@ -251,6 +288,16 @@ export function GalleryPage({ apiClient, enabled }: GalleryPageProps) {
             ) : null}
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {(totalImages ?? galleryQuery.data?.items.length ?? 0) > 0 ? (
+              <button
+                type="button"
+                disabled={downloadingZip || downloadingImageId !== null || isDeleting}
+                onClick={() => void handleDownloadAllZip()}
+                className="rounded-lg border border-slate-300 bg-slate-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-45"
+              >
+                {downloadingZip ? 'Preparing ZIP…' : 'Download all ZIP'}
+              </button>
+            ) : null}
             {(galleryQuery.data?.items.length ?? 0) > 0 ? (
               <button
                 type="button"

@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -362,16 +363,7 @@ pub async fn get_storage(
     }))
 }
 
-pub async fn get_gallery(
-    _owner: OwnerPrincipal,
-    State(state): State<Arc<AppState>>,
-    StrictQuery(query): StrictQuery<GalleryQuery>,
-) -> Result<Json<Page<GalleryItemDto>>, ApiError> {
-    let limit = query.limit.unwrap_or(DEFAULT_PAGE_LIMIT);
-    if !(1..=MAX_PAGE_LIMIT).contains(&limit) {
-        return Err(ApiError::BadRequest("limit must be between 1 and 100"));
-    }
-
+fn parse_gallery_filter(query: &GalleryQuery) -> Result<GalleryFilter, ApiError> {
     let device_id = match query.device_id.as_deref() {
         Some(d) => Some(
             validate_canonical_uuid(d)
@@ -415,13 +407,26 @@ pub async fn get_gallery(
         None => None,
     };
 
-    let filter = GalleryFilter {
+    Ok(GalleryFilter {
         device_id,
         from_ms,
         to_ms,
         folder,
         q_ascii_lower,
-    };
+    })
+}
+
+pub async fn get_gallery(
+    _owner: OwnerPrincipal,
+    State(state): State<Arc<AppState>>,
+    StrictQuery(query): StrictQuery<GalleryQuery>,
+) -> Result<Json<Page<GalleryItemDto>>, ApiError> {
+    let limit = query.limit.unwrap_or(DEFAULT_PAGE_LIMIT);
+    if !(1..=MAX_PAGE_LIMIT).contains(&limit) {
+        return Err(ApiError::BadRequest("limit must be between 1 and 100"));
+    }
+
+    let filter = parse_gallery_filter(&query)?;
     let filter_sig = compute_gallery_filter_sig(&filter);
     let cursor = match query.cursor.as_deref() {
         Some(c) => Some(decode_gallery_cursor(c, &filter_sig)?),
@@ -754,6 +759,7 @@ pub async fn get_call_logs(
 struct PermittedFileStream {
     inner: ReaderStream<tokio::fs::File>,
     _permit: OwnedSemaphorePermit,
+    _temp_path: Option<tempfile::TempPath>,
 }
 
 impl Stream for PermittedFileStream {
@@ -880,6 +886,7 @@ pub async fn get_image_preview(
     let stream = PermittedFileStream {
         inner: ReaderStream::with_capacity(file, STREAM_CHUNK_SIZE),
         _permit: read_permit,
+        _temp_path: None,
     };
 
     let mut resp = Response::new(Body::from_stream(stream));
@@ -918,6 +925,7 @@ pub async fn get_image_original(
     let stream = PermittedFileStream {
         inner: ReaderStream::with_capacity(file, STREAM_CHUNK_SIZE),
         _permit: read_permit,
+        _temp_path: None,
     };
     let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = StatusCode::OK;
@@ -931,5 +939,209 @@ pub async fn get_image_original(
     if let Ok(cd) = HeaderValue::from_str(&disp) {
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
     }
+    Ok(resp)
+}
+
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    crc = !crc;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn zip_entry_name(row: &crate::db::ImageRow) -> String {
+    let ext = match row.mime_type.as_str() {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        _ => "bin",
+    };
+    let clean: String = row
+        .filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = clean
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(clean.as_str())
+        .trim_matches('_');
+    let short_id: String = row.id.chars().filter(|c| *c != '-').take(8).collect();
+    if stem.is_empty() {
+        format!("{short_id}.{ext}")
+    } else {
+        format!("{stem}_{short_id}.{ext}")
+    }
+}
+
+struct ZipCentralEntry {
+    name: Vec<u8>,
+    crc32: u32,
+    size: u32,
+    local_header_offset: u32,
+}
+
+fn build_zip_store_archive(
+    entries: Vec<(String, std::path::PathBuf)>,
+) -> std::io::Result<(std::fs::File, tempfile::TempPath, u64)> {
+    let (mut zip_file, temp_path) = tempfile::NamedTempFile::new()?.into_parts();
+    let mut central: Vec<ZipCentralEntry> = Vec::with_capacity(entries.len());
+    let mut offset: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+
+    for (name, path) in entries {
+        let mut src = fs::File::open(&path)?;
+        let meta = src.metadata()?;
+        let size_u64 = meta.len();
+        let size = u32::try_from(size_u64)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "file exceeds 4 GiB zip32 limit"))?;
+        let local_offset = u32::try_from(offset)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "archive exceeds 4 GiB zip32 limit"))?;
+
+        let name_bytes = name.into_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "filename too long"))?;
+
+        // Reserve 30-byte local header + filename, then stream data & compute CRC32.
+        let mut local_hdr = [0u8; 30];
+        local_hdr[0..4].copy_from_slice(&0x0403_4B50u32.to_le_bytes());
+        local_hdr[4..6].copy_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        local_hdr[6..8].copy_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        local_hdr[8..10].copy_from_slice(&0u16.to_le_bytes()); // method 0: Store
+        local_hdr[18..22].copy_from_slice(&size.to_le_bytes());
+        local_hdr[22..26].copy_from_slice(&size.to_le_bytes());
+        local_hdr[26..28].copy_from_slice(&name_len.to_le_bytes());
+
+        zip_file.write_all(&local_hdr)?;
+        zip_file.write_all(&name_bytes)?;
+
+        let mut crc = 0u32;
+        let mut written: u64 = 0;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            crc = crc32_update(crc, &buf[..n]);
+            zip_file.write_all(&buf[..n])?;
+            written += n as u64;
+        }
+        if written != size_u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "source file size changed while reading",
+            ));
+        }
+
+        // Patch CRC32 in local file header at offset + 14.
+        let end_pos = zip_file.stream_position()?;
+        zip_file.seek(SeekFrom::Start(offset + 14))?;
+        zip_file.write_all(&crc.to_le_bytes())?;
+        zip_file.seek(SeekFrom::Start(end_pos))?;
+
+        central.push(ZipCentralEntry {
+            name: name_bytes,
+            crc32: crc,
+            size,
+            local_header_offset: local_offset,
+        });
+        offset = end_pos;
+    }
+
+    let cd_offset = u32::try_from(offset)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "archive exceeds 4 GiB zip32 limit"))?;
+    let mut cd_size: u32 = 0;
+    for entry in &central {
+        let name_len = entry.name.len() as u16;
+        let mut cd_hdr = [0u8; 46];
+        cd_hdr[0..4].copy_from_slice(&0x0201_4B50u32.to_le_bytes());
+        cd_hdr[4..6].copy_from_slice(&20u16.to_le_bytes());
+        cd_hdr[6..8].copy_from_slice(&20u16.to_le_bytes());
+        cd_hdr[8..10].copy_from_slice(&0x0800u16.to_le_bytes());
+        cd_hdr[10..12].copy_from_slice(&0u16.to_le_bytes()); // Store
+        cd_hdr[16..20].copy_from_slice(&entry.crc32.to_le_bytes());
+        cd_hdr[20..24].copy_from_slice(&entry.size.to_le_bytes());
+        cd_hdr[24..28].copy_from_slice(&entry.size.to_le_bytes());
+        cd_hdr[28..30].copy_from_slice(&name_len.to_le_bytes());
+        cd_hdr[42..46].copy_from_slice(&entry.local_header_offset.to_le_bytes());
+        zip_file.write_all(&cd_hdr)?;
+        zip_file.write_all(&entry.name)?;
+        cd_size = cd_size
+            .checked_add(46 + u32::from(name_len))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "central directory overflow"))?;
+    }
+
+    let count = u16::try_from(central.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "too many entries for zip32"))?;
+    let mut eocd = [0u8; 22];
+    eocd[0..4].copy_from_slice(&0x0605_4B50u32.to_le_bytes());
+    eocd[8..10].copy_from_slice(&count.to_le_bytes());
+    eocd[10..12].copy_from_slice(&count.to_le_bytes());
+    eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+    eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+    zip_file.write_all(&eocd)?;
+    zip_file.flush()?;
+    let total_len = zip_file.stream_position()?;
+    zip_file.seek(SeekFrom::Start(0))?;
+    Ok((zip_file, temp_path, total_len))
+}
+
+pub async fn get_gallery_zip(
+    _owner: OwnerPrincipal,
+    State(state): State<Arc<AppState>>,
+    StrictQuery(query): StrictQuery<GalleryQuery>,
+) -> Result<Response, ApiError> {
+    let filter = parse_gallery_filter(&query)?;
+    let mut cursor: Option<(i64, String)> = None;
+    let mut entries: Vec<(String, std::path::PathBuf)> = Vec::new();
+
+    loop {
+        let (rows, next) = state.db.query_gallery(&filter, 100, cursor).await?;
+        for row in rows {
+            let (verified_row, canon_path, _) = verify_image_file_ready(&state, &row.id).await?;
+            entries.push((zip_entry_name(&verified_row), canon_path));
+        }
+        match next {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+
+    let read_permit = state.admission.try_acquire_read()?;
+    let (std_file, temp_path, total_len) = tokio::task::spawn_blocking(move || build_zip_store_archive(entries))
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map_err(|_| ApiError::Unavailable {
+            retry_after_secs: Some(2),
+        })?;
+
+    let tokio_file = tokio::fs::File::from_std(std_file);
+    let stream = PermittedFileStream {
+        inner: ReaderStream::with_capacity(tokio_file, STREAM_CHUNK_SIZE),
+        _permit: read_permit,
+        _temp_path: Some(temp_path),
+    };
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    if let Ok(cl) = HeaderValue::from_str(&total_len.to_string()) {
+        resp.headers_mut().insert(header::CONTENT_LENGTH, cl);
+    }
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"private-photos-backup.zip\""),
+    );
     Ok(resp)
 }

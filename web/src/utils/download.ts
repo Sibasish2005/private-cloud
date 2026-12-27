@@ -101,3 +101,59 @@ export async function downloadOriginalFromApi(
     activeDownloadCount = Math.max(0, activeDownloadCount - 1);
   }
 }
+
+export async function downloadGalleryZipFromApi(
+  apiClient: ApiClient,
+  params: {
+    deviceId?: string;
+    from?: string;
+    to?: string;
+    folder?: string;
+    q?: string;
+  },
+  signal: AbortSignal,
+): Promise<void> {
+  if (activeDownloadCount >= 1) {
+    throw new Error('Another download is already in progress');
+  }
+  activeDownloadCount += 1;
+  let objectUrl: string | null = null;
+
+  try {
+    const resp = await apiClient.fetchGalleryZipResponse(params, signal);
+    const suggestedName = 'private-photos-backup.zip';
+    const pickerWindow = window as SavePickerWindow;
+
+    if (typeof pickerWindow.showSaveFilePicker === 'function' && resp.body) {
+      try {
+        const handle = await pickerWindow.showSaveFilePicker({
+          suggestedName,
+          types: [{ description: 'ZIP archive', accept: { 'application/zip': ['.zip'] } }],
+        });
+        const writable = await handle.createWritable();
+        await resp.body.pipeTo(writable, { signal });
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        throw err;
+      }
+    }
+
+    const blob = await resp.blob();
+    objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = suggestedName;
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  } finally {
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
+    }
+    activeDownloadCount = Math.max(0, activeDownloadCount - 1);
+  }
+}

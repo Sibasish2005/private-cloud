@@ -88,6 +88,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/settings", get(admin::get_settings).put(admin::put_settings))
         .route("/storage", get(admin::get_storage))
         .route("/gallery", get(admin::get_gallery))
+        .route("/gallery/zip", get(admin::get_gallery_zip))
         .route("/contacts", get(admin::get_contacts))
         .route("/contacts/batch-delete", post(admin::post_batch_delete_contacts))
         .route("/contacts/{id}", delete(admin::delete_contact))

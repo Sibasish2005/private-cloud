@@ -426,6 +426,32 @@ export class ApiClient {
     return resp;
   }
 
+  async fetchGalleryZipResponse(
+    params: {
+      deviceId?: string;
+      from?: string;
+      to?: string;
+      folder?: string;
+      q?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const sp = new URLSearchParams();
+    if (params.deviceId) sp.set('device_id', params.deviceId);
+    if (params.from) sp.set('from', params.from);
+    if (params.to) sp.set('to', params.to);
+    if (params.folder) sp.set('folder', params.folder);
+    if (params.q) sp.set('q', params.q);
+    const qs = sp.toString();
+    const path = qs ? `/admin/gallery/zip?${qs}` : '/admin/gallery/zip';
+    return this.executeRaw(path, {
+      method: 'GET',
+      accept: 'application/zip, */*',
+      signal,
+      maxReadRetries: 0,
+    });
+  }
+
   async fetchStorage(signal?: AbortSignal): Promise<StorageDto> {
     const resp = await this.executeRaw('/admin/storage', { method: 'GET', signal });
     return (await resp.json()) as StorageDto;
