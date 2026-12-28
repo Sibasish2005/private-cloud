@@ -83,6 +83,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             put(admin::put_device_revocation),
         )
         .route("/devices/{id}/reopen", put(admin::put_device_reopen))
+        .route("/devices/{id}/command", post(admin::post_device_command))
         .route("/devices/{id}", delete(admin::delete_device))
         .route("/overview", get(admin::get_overview))
         .route("/settings", get(admin::get_settings).put(admin::put_settings))

@@ -30,6 +30,15 @@ export type DeviceDto = {
   reported_blocked: number | null;
   reported_error: string | null;
   reported_at: string | null;
+  battery_pct?: number | null;
+  is_charging?: boolean | null;
+  battery_opt_ignored?: boolean | null;
+  network_type?: string | null;
+  last_error_detail?: string | null;
+  pending_command?: string | null;
+  pending_command_at?: string | null;
+  last_command_ack?: string | null;
+  last_command_ack_at?: string | null;
 };
 
 export type CreateInvitationResponse = {

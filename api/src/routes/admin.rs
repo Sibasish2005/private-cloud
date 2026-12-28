@@ -26,7 +26,7 @@ use crate::models::{
     validate_canonical_uuid, validate_folder, validate_peer_id, BatchDeleteContactsRequest,
     BatchDeleteImagesRequest, CallLogDto, CallLogsQuery, ContactDto, ContactsQuery,
     CreateInvitationRequest, CreateInvitationResponse, DeleteContactsResponse,
-    DeleteImagesResponse, DeviceDto, DevicesQuery, EmptyObject,
+    DeleteImagesResponse, DeviceCommandRequest, DeviceDto, DevicesQuery, EmptyObject,
     GalleryItemDto, GalleryQuery, OverviewResponse, Page, PendingPreviewDto, SettingsDto,
     DEFAULT_PAGE_LIMIT, MAX_CURSOR_BYTES, MAX_FILE_BYTES_CAP, MAX_PAGE_LIMIT,
     MIN_MVP_RESERVE_BYTES,
@@ -127,6 +127,14 @@ fn map_device_row(row: DeviceRow) -> Result<DeviceDto, ApiError> {
         Some(ms) => Some(format_ms_rfc3339(ms).map_err(|_| ApiError::Internal)?),
         None => None,
     };
+    let pending_command_at = match row.pending_command_at_ms {
+        Some(ms) => Some(format_ms_rfc3339(ms).map_err(|_| ApiError::Internal)?),
+        None => None,
+    };
+    let last_command_ack_at = match row.last_command_ack_at_ms {
+        Some(ms) => Some(format_ms_rfc3339(ms).map_err(|_| ApiError::Internal)?),
+        None => None,
+    };
 
     Ok(DeviceDto {
         id: row.id,
@@ -144,6 +152,15 @@ fn map_device_row(row: DeviceRow) -> Result<DeviceDto, ApiError> {
         reported_blocked: row.reported_blocked,
         reported_error: row.reported_error,
         reported_at,
+        battery_pct: row.battery_pct,
+        is_charging: row.is_charging,
+        battery_opt_ignored: row.battery_opt_ignored,
+        network_type: row.network_type,
+        last_error_detail: row.last_error_detail,
+        pending_command: row.pending_command,
+        pending_command_at,
+        last_command_ack: row.last_command_ack,
+        last_command_ack_at,
     })
 }
 
@@ -231,6 +248,29 @@ pub async fn put_device_reopen(
 ) -> Result<Json<DeviceDto>, ApiError> {
     let device_id_str = device_id.hyphenated().to_string();
     let Some(row) = state.db.reopen_device(&device_id_str).await? else {
+        return Err(ApiError::NotFound);
+    };
+    Ok(Json(map_device_row(row)?))
+}
+
+pub async fn post_device_command(
+    _owner: OwnerPrincipal,
+    State(state): State<Arc<AppState>>,
+    StrictPathUuid(device_id): StrictPathUuid,
+    StrictJson(req): StrictJson<DeviceCommandRequest>,
+) -> Result<Json<DeviceDto>, ApiError> {
+    let cmd = req.command.trim();
+    if !matches!(cmd, "ping" | "scan_now" | "upload_now" | "sync_contacts") {
+        return Err(ApiError::InvalidFields(
+            "command must be one of: ping, scan_now, upload_now, sync_contacts",
+        ));
+    }
+    let device_id_str = device_id.hyphenated().to_string();
+    let Some(row) = state
+        .db
+        .queue_device_command(&device_id_str, cmd, now_utc_ms())
+        .await?
+    else {
         return Err(ApiError::NotFound);
     };
     Ok(Json(map_device_row(row)?))

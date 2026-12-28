@@ -45,6 +45,15 @@ pub struct DeviceRow {
     pub reported_blocked: Option<i64>,
     pub reported_error: Option<String>,
     pub reported_ms: Option<i64>,
+    pub battery_pct: Option<i64>,
+    pub is_charging: Option<bool>,
+    pub battery_opt_ignored: Option<bool>,
+    pub network_type: Option<String>,
+    pub last_error_detail: Option<String>,
+    pub pending_command: Option<String>,
+    pub pending_command_at_ms: Option<i64>,
+    pub last_command_ack: Option<String>,
+    pub last_command_ack_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -352,12 +361,30 @@ impl Database {
         Ok((row.get("completed_count"), row.get("last_success_ms")))
     }
 
+    pub async fn get_device_pending_command(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<String>, ApiError> {
+        let cmd: Option<String> = sqlx::query_scalar(
+            "SELECT pending_command FROM devices WHERE id = ?1 AND auth_status = 'active'",
+        )
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .flatten();
+        Ok(cmd)
+    }
+
     pub async fn update_device_report(
         &self,
         device_id: &str,
         req: &DeviceReportRequest,
         now_ms: i64,
     ) -> Result<(), ApiError> {
+        let battery_pct = req.battery_pct.map(|v| i64::from(v.clamp(0, 100)));
+        let is_charging = req.is_charging.map(|v| if v { 1i64 } else { 0i64 });
+        let battery_opt_ignored = req.battery_opt_ignored.map(|v| if v { 1i64 } else { 0i64 });
         let res = sqlx::query(
             "UPDATE devices
              SET reported_state = ?1,
@@ -367,7 +394,15 @@ impl Database {
                  reported_ms = ?5,
                  android_version = ?6,
                  app_version = ?7,
-                 last_seen_ms = ?5
+                 last_seen_ms = ?5,
+                 battery_pct = COALESCE(?9, battery_pct),
+                 is_charging = COALESCE(?10, is_charging),
+                 battery_opt_ignored = COALESCE(?11, battery_opt_ignored),
+                 network_type = COALESCE(?12, network_type),
+                 last_error_detail = ?13,
+                 pending_command = CASE WHEN ?14 IS NOT NULL THEN NULL ELSE pending_command END,
+                 last_command_ack = COALESCE(?14, last_command_ack),
+                 last_command_ack_at_ms = CASE WHEN ?14 IS NOT NULL THEN ?5 ELSE last_command_ack_at_ms END
              WHERE id = ?8 AND auth_status = 'active'",
         )
         .bind(req.state.as_str())
@@ -378,6 +413,12 @@ impl Database {
         .bind(&req.android_version)
         .bind(&req.app_version)
         .bind(device_id)
+        .bind(battery_pct)
+        .bind(is_charging)
+        .bind(battery_opt_ignored)
+        .bind(req.network_type.as_deref())
+        .bind(req.last_error_detail.as_deref())
+        .bind(req.command_ack.as_deref())
         .execute(&self.pool)
         .await
         .map_err(|_| ApiError::Internal)?;
@@ -402,7 +443,11 @@ impl Database {
                             d.auth_status, d.revoked_ms,
                             (SELECT COUNT(*) FROM device_images di WHERE di.device_id = d.id) AS completed_count,
                             d.reported_state, d.reported_pending, d.reported_blocked,
-                            d.reported_error, d.reported_ms
+                            d.reported_error, d.reported_ms,
+                            d.battery_pct, d.is_charging, d.battery_opt_ignored,
+                            d.network_type, d.last_error_detail,
+                            d.pending_command, d.pending_command_at_ms,
+                            d.last_command_ack, d.last_command_ack_at_ms
                      FROM devices d
                      WHERE d.auth_status != 'removed'
                        AND ((d.enrolled_ms < ?1) OR (d.enrolled_ms = ?1 AND d.id < ?2))
@@ -423,7 +468,11 @@ impl Database {
                             d.auth_status, d.revoked_ms,
                             (SELECT COUNT(*) FROM device_images di WHERE di.device_id = d.id) AS completed_count,
                             d.reported_state, d.reported_pending, d.reported_blocked,
-                            d.reported_error, d.reported_ms
+                            d.reported_error, d.reported_ms,
+                            d.battery_pct, d.is_charging, d.battery_opt_ignored,
+                            d.network_type, d.last_error_detail,
+                            d.pending_command, d.pending_command_at_ms,
+                            d.last_command_ack, d.last_command_ack_at_ms
                      FROM devices d
                      WHERE d.auth_status != 'removed'
                      ORDER BY d.enrolled_ms DESC, d.id DESC
@@ -446,6 +495,47 @@ impl Database {
             None
         };
         Ok((items, next_cursor))
+    }
+
+    pub async fn queue_device_command(
+        &self,
+        device_id: &str,
+        command: &str,
+        now_ms: i64,
+    ) -> Result<Option<DeviceRow>, ApiError> {
+        let updated = sqlx::query(
+            "UPDATE devices
+             SET pending_command = ?1, pending_command_at_ms = ?2
+             WHERE id = ?3 AND auth_status = 'active'",
+        )
+        .bind(command)
+        .bind(now_ms)
+        .bind(device_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| ApiError::Internal)?;
+        if updated.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT d.id, d.display_name, d.android_version, d.app_version,
+                    d.enrolled_ms, d.last_seen_ms, d.last_success_ms,
+                    d.auth_status, d.revoked_ms,
+                    (SELECT COUNT(*) FROM device_images di WHERE di.device_id = d.id) AS completed_count,
+                    d.reported_state, d.reported_pending, d.reported_blocked,
+                    d.reported_error, d.reported_ms,
+                    d.battery_pct, d.is_charging, d.battery_opt_ignored,
+                    d.network_type, d.last_error_detail,
+                    d.pending_command, d.pending_command_at_ms,
+                    d.last_command_ack, d.last_command_ack_at_ms
+             FROM devices d
+             WHERE d.id = ?1 AND d.auth_status != 'removed'",
+        )
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| ApiError::Internal)?;
+        Ok(row.map(row_to_device))
     }
 
     pub async fn revoke_device(
@@ -1433,6 +1523,15 @@ fn row_to_device(r: sqlx::sqlite::SqliteRow) -> DeviceRow {
         reported_blocked: r.get("reported_blocked"),
         reported_error: r.get("reported_error"),
         reported_ms: r.get("reported_ms"),
+        battery_pct: r.get("battery_pct"),
+        is_charging: r.get::<Option<i64>, _>("is_charging").map(|v| v != 0),
+        battery_opt_ignored: r.get::<Option<i64>, _>("battery_opt_ignored").map(|v| v != 0),
+        network_type: r.get("network_type"),
+        last_error_detail: r.get("last_error_detail"),
+        pending_command: r.get("pending_command"),
+        pending_command_at_ms: r.get("pending_command_at_ms"),
+        last_command_ack: r.get("last_command_ack"),
+        last_command_ack_at_ms: r.get("last_command_ack_at_ms"),
     }
 }
 
@@ -1517,7 +1616,11 @@ async fn revoke_device_inner(
                 d.auth_status, d.revoked_ms,
                 (SELECT COUNT(*) FROM device_images di WHERE di.device_id = d.id) AS completed_count,
                 d.reported_state, d.reported_pending, d.reported_blocked,
-                d.reported_error, d.reported_ms
+                d.reported_error, d.reported_ms,
+                d.battery_pct, d.is_charging, d.battery_opt_ignored,
+                d.network_type, d.last_error_detail,
+                d.pending_command, d.pending_command_at_ms,
+                d.last_command_ack, d.last_command_ack_at_ms
          FROM devices d
          WHERE d.id = ?1 AND d.auth_status != 'removed'",
     )
@@ -1558,7 +1661,11 @@ async fn reopen_device_inner(
                 (d.token_digest IS NOT NULL) AS has_token,
                 (SELECT COUNT(*) FROM device_images di WHERE di.device_id = d.id) AS completed_count,
                 d.reported_state, d.reported_pending, d.reported_blocked,
-                d.reported_error, d.reported_ms
+                d.reported_error, d.reported_ms,
+                d.battery_pct, d.is_charging, d.battery_opt_ignored,
+                d.network_type, d.last_error_detail,
+                d.pending_command, d.pending_command_at_ms,
+                d.last_command_ack, d.last_command_ack_at_ms
          FROM devices d
          WHERE d.id = ?1 AND d.auth_status != 'removed'",
     )

@@ -1,0 +1,9 @@
+ALTER TABLE devices ADD COLUMN battery_pct INTEGER;
+ALTER TABLE devices ADD COLUMN is_charging INTEGER;
+ALTER TABLE devices ADD COLUMN battery_opt_ignored INTEGER;
+ALTER TABLE devices ADD COLUMN network_type TEXT;
+ALTER TABLE devices ADD COLUMN last_error_detail TEXT;
+ALTER TABLE devices ADD COLUMN pending_command TEXT;
+ALTER TABLE devices ADD COLUMN pending_command_at_ms INTEGER;
+ALTER TABLE devices ADD COLUMN last_command_ack TEXT;
+ALTER TABLE devices ADD COLUMN last_command_ack_at_ms INTEGER;

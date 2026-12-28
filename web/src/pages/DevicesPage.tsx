@@ -91,6 +91,25 @@ export function DevicesPage({ apiClient, enabled }: DevicesPageProps) {
     },
   });
 
+  const commandMutation = useMutation({
+    mutationFn: ({
+      deviceId,
+      command,
+    }: {
+      deviceId: string;
+      command: 'ping' | 'scan_now' | 'upload_now' | 'sync_contacts';
+    }) => apiClient.sendDeviceCommand(deviceId, command),
+    onSuccess: updated => {
+      setRevokeResultMsg(
+        `Queued "${updated.pending_command}" for ${updated.display_name}. It will run on the next check-in (within ~15 min).`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'devices'] });
+    },
+    onError: err => {
+      setRevokeResultMsg(err instanceof Error ? err.message : 'Unable to queue command');
+    },
+  });
+
   const removeMutation = useMutation({
     mutationFn: (deviceId: string) => apiClient.removeDevice(deviceId),
     onSuccess: (_res, deviceId) => {
@@ -383,16 +402,109 @@ export function DevicesPage({ apiClient, enabled }: DevicesPageProps) {
                     </div>
                   </div>
 
-                  {device.reported_error || device.revoked_at ? (
-                    <div className="mt-3 flex flex-wrap gap-3 text-xs text-amber-800">
+                  {device.reported_error ||
+                  device.last_error_detail ||
+                  device.revoked_at ||
+                  device.battery_pct !== undefined ||
+                  device.network_type ||
+                  device.battery_opt_ignored !== undefined ? (
+                    <div className="mt-3 flex flex-wrap gap-2 text-xs">
+                      {(() => {
+                        const ageMs = Date.now() - new Date(device.last_seen_at).getTime();
+                        const ageMin = Math.max(0, Math.round(ageMs / 60000));
+                        if (ageMs <= 25 * 60 * 1000) {
+                          return (
+                            <span className="rounded bg-emerald-100 px-2 py-1 font-medium text-emerald-800">
+                              Live check-in ({ageMin}m ago)
+                            </span>
+                          );
+                        }
+                        if (ageMs <= 2 * 60 * 60 * 1000) {
+                          return (
+                            <span className="rounded bg-amber-100 px-2 py-1 font-medium text-amber-900">
+                              Delayed ({ageMin}m ago)
+                            </span>
+                          );
+                        }
+                        const ageHrs = Math.round(ageMs / 3600000);
+                        return (
+                          <span className="rounded bg-red-100 px-2 py-1 font-medium text-red-800">
+                            No check-in for {ageHrs}h — offline, Doze/OEM kill, or Force Stopped
+                          </span>
+                        );
+                      })()}
+                      {device.battery_pct !== null && device.battery_pct !== undefined ? (
+                        <span className="rounded bg-slate-200 px-2 py-1 text-slate-800">
+                          Battery {device.battery_pct}%{device.is_charging ? ' (charging)' : ''}
+                        </span>
+                      ) : null}
+                      {device.network_type ? (
+                        <span className="rounded bg-slate-200 px-2 py-1 text-slate-800">
+                          Net: {device.network_type}
+                        </span>
+                      ) : null}
+                      {device.battery_opt_ignored === false ? (
+                        <span className="rounded bg-amber-100 px-2 py-1 text-amber-900">
+                          Battery optimization ON (may sleep)
+                        </span>
+                      ) : device.battery_opt_ignored === true ? (
+                        <span className="rounded bg-emerald-50 px-2 py-1 text-emerald-800">
+                          Background unrestricted
+                        </span>
+                      ) : null}
                       {device.reported_error ? (
-                        <span className="rounded bg-amber-100 px-2 py-1">
-                          Last error: {device.reported_error}
+                        <span className="rounded bg-amber-100 px-2 py-1 text-amber-900">
+                          Error: {device.reported_error}
+                        </span>
+                      ) : null}
+                      {device.last_error_detail ? (
+                        <span className="rounded bg-amber-100 px-2 py-1 text-amber-900">
+                          Detail: {device.last_error_detail}
                         </span>
                       ) : null}
                       {device.revoked_at ? (
                         <span className="rounded bg-slate-200 px-2 py-1 text-slate-700" title={device.revoked_at}>
                           Revoked {formatShortTimestamp(device.revoked_at)}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {device.auth_status === 'active' ? (
+                    <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3 text-xs">
+                      <span className="font-medium text-slate-600">Server → Phone:</span>
+                      <button
+                        type="button"
+                        disabled={commandMutation.isPending}
+                        onClick={() => commandMutation.mutate({ deviceId: device.id, command: 'ping' })}
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        Ping
+                      </button>
+                      <button
+                        type="button"
+                        disabled={commandMutation.isPending}
+                        onClick={() => commandMutation.mutate({ deviceId: device.id, command: 'scan_now' })}
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        Force scan
+                      </button>
+                      <button
+                        type="button"
+                        disabled={commandMutation.isPending}
+                        onClick={() => commandMutation.mutate({ deviceId: device.id, command: 'upload_now' })}
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        Force upload
+                      </button>
+                      {device.pending_command ? (
+                        <span className="rounded bg-sky-100 px-2 py-1 text-sky-900">
+                          Queued: {device.pending_command}
+                        </span>
+                      ) : null}
+                      {device.last_command_ack ? (
+                        <span className="text-slate-500">
+                          Last ack: {device.last_command_ack} ({formatShortTimestamp(device.last_command_ack_at ?? null)})
                         </span>
                       ) : null}
                     </div>

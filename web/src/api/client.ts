@@ -298,6 +298,17 @@ export class ApiClient {
     return (await resp.json()) as DeviceDto;
   }
 
+  async sendDeviceCommand(
+    deviceId: string,
+    command: 'ping' | 'scan_now' | 'upload_now' | 'sync_contacts',
+  ): Promise<DeviceDto> {
+    const resp = await this.executeRaw(`/admin/devices/${encodeURIComponent(deviceId)}/command`, {
+      method: 'POST',
+      body: { command },
+    });
+    return (await resp.json()) as DeviceDto;
+  }
+
   async removeDevice(deviceId: string): Promise<void> {
     await this.executeRaw(`/admin/devices/${encodeURIComponent(deviceId)}`, {
       method: 'DELETE',

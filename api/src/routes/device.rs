@@ -120,6 +120,7 @@ pub async fn get_status(
     );
 
     let (accepting, reason) = evaluate_acceptance(&state, &settings, &headroom, query.size_bytes);
+    let pending_command = state.db.get_device_pending_command(&device.id_str).await?;
     let last_success_at = match last_success_ms {
         Some(ms) => Some(format_ms_rfc3339(ms).map_err(|_| ApiError::Internal)?),
         None => None,
@@ -133,6 +134,7 @@ pub async fn get_status(
         reason,
         max_file_bytes: settings.max_file_bytes,
         recovery_epoch: state.config.recovery_epoch.hyphenated().to_string(),
+        pending_command,
     }))
 }
 
@@ -150,6 +152,18 @@ pub async fn put_report(
         .map_err(ApiError::InvalidFields)?;
     validate_bounded_text(&req.app_version, 1, 32, "invalid app_version")
         .map_err(ApiError::InvalidFields)?;
+    if let Some(ref net) = req.network_type {
+        validate_bounded_text(net, 1, 24, "invalid network_type")
+            .map_err(ApiError::InvalidFields)?;
+    }
+    if let Some(ref detail) = req.last_error_detail {
+        validate_bounded_text(detail, 1, 160, "invalid last_error_detail")
+            .map_err(ApiError::InvalidFields)?;
+    }
+    if let Some(ref ack) = req.command_ack {
+        validate_bounded_text(ack, 1, 32, "invalid command_ack")
+            .map_err(ApiError::InvalidFields)?;
+    }
 
     state
         .db

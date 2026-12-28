@@ -78,6 +78,8 @@ pub struct DeviceStatusResponse {
     pub reason: &'static str,
     pub max_file_bytes: i64,
     pub recovery_epoch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -137,6 +139,24 @@ pub struct DeviceReportRequest {
     pub last_error: Option<ReportedError>,
     pub android_version: String,
     pub app_version: String,
+    #[serde(default)]
+    pub battery_pct: Option<i32>,
+    #[serde(default)]
+    pub is_charging: Option<bool>,
+    #[serde(default)]
+    pub battery_opt_ignored: Option<bool>,
+    #[serde(default)]
+    pub network_type: Option<String>,
+    #[serde(default)]
+    pub last_error_detail: Option<String>,
+    #[serde(default)]
+    pub command_ack: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceCommandRequest {
+    pub command: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,6 +176,15 @@ pub struct DeviceDto {
     pub reported_blocked: Option<i64>,
     pub reported_error: Option<String>,
     pub reported_at: Option<String>,
+    pub battery_pct: Option<i64>,
+    pub is_charging: Option<bool>,
+    pub battery_opt_ignored: Option<bool>,
+    pub network_type: Option<String>,
+    pub last_error_detail: Option<String>,
+    pub pending_command: Option<String>,
+    pub pending_command_at: Option<String>,
+    pub last_command_ack: Option<String>,
+    pub last_command_ack_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
